@@ -1,0 +1,9 @@
+/bin/
+/deps/
+*.lnk
+*.msi
+*.wixobj
+*.wixpdb
+*.exe
+*.user
+*.log
