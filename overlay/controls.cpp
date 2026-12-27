@@ -1,0 +1,409 @@
+#include "controls.h"
+
+uint32_t idOf(const std::wstring& text) {
+    uint32_t hash = 2166136261u;
+    for (wchar_t c : text) hash = (hash ^ c) * 16777619u;
+    return hash;
+}
+
+// ---------------------------------------------------------------- input
+
+void Controls::move(float x, float y) {
+    if (x != x_ || y != y_) stirred_ = true;
+    x_ = x;
+    y_ = y;
+}
+
+void Controls::wheel(float steps) {
+    wheel_ += steps;
+    stirred_ = true;
+}
+
+void Controls::button(bool down) {
+    stirred_ = true;
+    if (down) pressed_ = true;
+    else released_ = true;
+    down_ = down;
+}
+
+bool Controls::settle() {
+    auto tasks = std::move(after_);
+    after_.clear();
+    for (auto& task : tasks) task();
+    return !tasks.empty();
+}
+
+void Controls::reset() {
+    values_.clear();
+    slides_.clear();
+    open_.id = answered_ = hintId_ = 0;
+    x_ = y_ = -1;
+    wheel_ = 0;
+    down_ = pressed_ = released_ = false;
+    active_ = 0;
+    time_ = 0;
+}
+
+Rect Controls::place(const char* name, uint32_t more, uint32_t part) const {
+    auto found = places_.find(id(name, more) + part);
+    return found == places_.end() ? Rect{} : found->second;
+}
+
+Rect Controls::place(const char* name, const std::wstring& more, uint32_t part) const { return place(name, idOf(more), part); }
+
+// ---------------------------------------------------------------- one picture
+
+void Controls::begin(Canvas& canvas, float width, float height, Ticks time) {
+    c_ = &canvas;
+    w_ = width;
+    h_ = height;
+    dt_ = time_ ? std::clamp(float(time - time_) / kSecond, 0.f, 0.1f) : 0;
+    time_ = time;
+    wait_ = 0.25;
+    again_ = false;
+    pointer_ = Pointer::Arrow;
+    level_ = 0;
+    clip_ = {0, 0, width, height};
+    places_.clear();
+    hint_.clear();
+    hintSeen_ = 0;
+}
+
+void Controls::above() {
+    clip_ = {0, 0, w_, h_};
+    list();
+    clip_ = {0, 0, w_, h_};
+    if (!hintSeen_) hintId_ = 0;
+    drawHint();
+}
+
+void Controls::end() {
+    if (released_) active_ = 0;
+    pressed_ = released_ = false;
+    wheel_ = 0;
+}
+
+// ---------------------------------------------------------------- controls
+
+// Moves a value towards its goal, a little with every picture.
+float Controls::ease(uint32_t id, float target, float speed) {
+    auto [it, fresh] = values_.try_emplace(id, target);
+    float& v = it->second;
+    if (fresh) return v;
+    v += (target - v) * (1 - std::exp(-speed * dt_));
+    if (std::fabs(v - target) < 0.004f) v = target;
+    else wait_ = 0;
+    return v;
+}
+
+// Lights up and goes out evenly, in 90 ms.
+float Controls::fade(uint32_t id, bool on) {
+    float& v = values_[id];
+    v = std::clamp(v + (on ? dt_ : -dt_) / 0.09f, 0.f, 1.f);
+    if (v != (on ? 1.f : 0.f)) wait_ = 0;
+    return v;
+}
+
+bool Controls::reachable() const {
+    if (passive_) return false;
+    if (open_.id) return level_ == 2;
+    return level_ || !covered();
+}
+
+Controls::Touch Controls::touch(uint32_t id, Rect r, bool enabled) {
+    Touch t;
+    if (passive_) return t;
+    places_[id] = r;
+    enabled = enabled && reachable();
+    const bool in = enabled && r.has(x_, y_) && clip_.has(x_, y_);
+    t.hover = in && (!active_ || active_ == id);
+    if (t.hover) pointer_ = Pointer::Hand;
+    if (t.hover && pressed_) active_ = id;
+    t.held = enabled && active_ == id && down_;
+    t.clicked = in && released_ && active_ == id;
+    if (t.clicked) again_ = true;
+    t.glow = fade(id, t.hover);
+    return t;
+}
+
+// Words that appear when the pointer rests on something for a moment.
+void Controls::hint(Rect area, const std::wstring& text, bool atOnce) {
+    if (text.empty() || active_ || !reachable() || !area.has(x_, y_) || !clip_.has(x_, y_)) return;
+    constexpr Ticks kRest = 400 * kMs;
+    const uint32_t key = idOf(text) ^ uint32_t(std::lround(area.x * 7919 + area.y * 104729));
+    hintSeen_ = key;
+    if (key != hintId_) {
+        hintId_ = key;
+        hintSince_ = atOnce ? time_ - kRest : time_;
+        values_[id("hint")] = 0;
+        hintX_ = x_;
+        hintY_ = y_;
+    }
+    const Ticks left = hintSince_ + kRest - time_;
+    if (left <= 0) hint_ = text;
+    else {
+        wait_ = std::min(wait_, double(left) / kSecond);
+        hintX_ = x_;
+        hintY_ = y_;
+    }
+}
+
+bool Controls::button(uint32_t id, Rect r, const std::wstring& label, const std::wstring& note, bool enabled, Color color) {
+    Touch t = touch(id, r, enabled);
+    const float d = c_->line();
+    const int light = t.held ? -6 : int(8 * t.glow);
+    c_->fill(r, kDark);
+    c_->fill(r.inset(d, d), kRim);
+    c_->fill(r.inset(2 * d, 2 * d), gray(0x23 + light), gray(0x1E + light));
+    color = enabled ? shade(color, int(20 * t.glow)) : gray(0x5A);
+    if (note.empty()) c_->text(label, r, kBold, color, Align::Center, Shadow::Below);
+    else {
+        c_->text(note, {r.x, r.y, r.w - 9, r.h}, kSmall, gray(enabled ? 0x80 : 0x4A), Align::Right);
+        c_->text(label, {r.x + 11, r.y, r.w - 11, r.h}, kBold, color, Align::Left, Shadow::Below);
+    }
+    return t.clicked;
+}
+
+// A symbol that can be clicked.
+bool Controls::sign(uint32_t id, Rect r, wchar_t symbol, float size, bool lit, bool enabled) {
+    Touch t = touch(id, r, enabled);
+    const Color color = !enabled ? gray(0x42) : lit ? accent_ : mix(gray(0x77), gray(0xDC), t.glow);
+    if (symbol == symbol::Pause) {
+        // Two equal strokes. Those of the font lie between the pixels.
+        const float w = c_->snap(size * 0.15f), gap = c_->snap(size * 0.22f), h = c_->snap(size * 0.74f), left = c_->snap(r.cx() - w - gap / 2), top = c_->snap(r.cy() - h / 2);
+        for (float x : {left, left + w + gap}) c_->fill({x, top, w, h}, color);
+    } else c_->icon(symbol, r.cx(), r.cy(), size, color);
+    return t.clicked;
+}
+
+// A little square and what it stands for. `y` is the middle.
+bool Controls::tick(uint32_t key, float x, float y, const std::wstring& label, bool& value, bool enabled) {
+    const float width = c_->measure(label, kPlain);
+    Touch t = touch(key, {x - 5, y - 10, 25 + width + 5, 20}, enabled);
+    if (t.clicked) value = !value;
+    const Rect box = c_->snap(Rect{x, y - 4, 8, 8});
+    const float d = c_->line(), on = ease(key + 1, value ? 1.f : 0.f, 24), live = enabled ? 1.f : 0.4f;
+    c_->fill(box, kDark);
+    const int light = int(14 * t.glow);
+    c_->fill(box.inset(d, d), mix(gray(0x4E + light), shade(accent_, -3 + light), on).with(live), mix(gray(0x34 + light), shade(accent_, -37 + light), on).with(live));
+    c_->text(label, {x + 20, y - 10, width + 4, 19}, kPlain, shade(kText, int(22 * t.glow)).with(live));
+    return t.clicked;
+}
+
+void Controls::meter(Rect r, float part, const std::wstring& text, Color color) {
+    r = c_->snap(r);
+    const float d = c_->line();
+    c_->fill(r, kDark);
+    const Rect in = r.inset(d, d);
+    c_->fill(in, gray(0x34), gray(0x44));
+    const float full = c_->snap(in.w * std::clamp(part, 0.f, 1.f));
+    if (full > 0) c_->fill({in.x, in.y, full, in.h}, shade(color, -6), shade(color, -54));
+    if (text.empty()) return;
+    const Font font{11, Face::Bold};
+    const float half = c_->measure(text, font) / 2 + 1, at = std::clamp(in.x + full, r.x + half, std::max(r.x + half, r.right() - half));
+    c_->text(text, {at - half, r.cy() - 6, 2 * half + 4, 17}, font, gray(0xE6), Align::Left, Shadow::Around);
+}
+
+// Whatever costs nothing follows at once. The rest hears of the value when it is let go: `step` is negative then.
+void Controls::slider(uint32_t key, Rect r, int& value, int low, int high, int step, const Format& text, bool enabled) {
+    const bool live = step > 0;
+    step = std::abs(step);
+    Touch t = touch(key, r.inset(-3, -6), enabled);
+    int shown = value;
+    if (active_ == key && !passive_) {
+        shown = std::clamp(low + int(std::lround(std::clamp((x_ - r.x) / r.w, 0.f, 1.f) * (high - low) / step)) * step, low, high);
+        if (live || released_) {
+            if (value != shown) again_ = true;
+            value = shown;
+        }
+    }
+    // A step to either side.
+    for (int side : {-1, 1}) {
+        const float d = c_->line(), arm = c_->snap(1.5f), y = c_->snap(r.cy() - d / 2), x = c_->snap(side < 0 ? r.x - 4 - 2 * arm : r.right() + 3);
+        Touch s = touch(key + 7 + side, {side < 0 ? r.x - 13 : r.right() + 3.5f, r.cy() - 9, 9.5f, 18}, enabled);
+        if (s.clicked) value = shown = std::clamp((side < 0 ? (value + step - 1) / step - 1 : value / step + 1) * step, low, high);
+        const Color color = gray(0x63 + int(90 * s.glow), enabled ? 1.f : 0.4f);
+        c_->fill({x, y, 2 * arm + d, d}, color);
+        if (side > 0) c_->fill({x + arm, y - arm, d, arm}, color), c_->fill({x + arm, y + d, d, arm}, color);
+    }
+    meter(r, float(shown - low) / float(high - low), text(shown), enabled ? shade(accent_, int(10 * t.glow)) : gray(0x70));
+}
+
+// A box that tells what is chosen. A click opens a list.
+bool Controls::combo(uint32_t key, Rect r, const std::wstring& text, bool enabled) {
+    Touch t = touch(key, r, enabled);
+    if (t.clicked) {
+        open_ = {key, r, true};
+        scrolls_[id("list.scroll")] = values_[id("list.scroll")] = 0;
+    }
+    r = c_->snap(r);
+    const bool open = open_.id == key;
+    const float d = c_->line();
+    const int light = open ? 10 : int(8 * t.glow);
+    c_->fill(r, kDark);
+    c_->fill(r.inset(d, d), gray(0x1F + light), gray(0x24 + light));
+    c_->text(text, {r.x + 8, r.y, r.w - 25, r.h - 1}, kPlain, gray(enabled ? 0x98 + 2 * light : 0x50));
+    const float p = c_->pixel(), x = c_->snap(r.right() - 13), y = c_->snap(r.cy() - 1);
+    const int rows = (int)std::lround(3 / p);
+    for (int i = 0; i < rows; i++) c_->fill({x + i * p, y + i * p, (2 * (rows - i) - 1) * p, p}, gray(enabled ? 0x98 + 2 * light : 0x50));
+    return open && !passive_;
+}
+
+// One of several.
+void Controls::drop(uint32_t key, Rect r, const Names& labels, int& selected, bool enabled) {
+    if (answered_ == key && !passive_) {
+        selected = answer_;
+        answered_ = 0;
+    }
+    if (!combo(key, r, selected >= 0 && selected < (int)labels.size() ? labels[selected] : L"", enabled)) return;
+    open_.lines.clear();
+    for (auto& label : labels) open_.lines.push_back({label, (int)open_.lines.size() == selected});
+}
+
+// Any of several. The list stays open until the user is done with it.
+void Controls::drop(uint32_t key, Rect r, const Parts& parts, bool enabled) {
+    if (answered_ == key && !passive_) {
+        *parts[answer_].value = !*parts[answer_].value;
+        answered_ = 0;
+    }
+    // As many names as there is room for.
+    std::wstring text;
+    int on = 0, possible = 0;
+    bool full = false;
+    for (auto& part : parts) {
+        if (!part.enabled) continue;
+        possible++;
+        if (!*part.value) continue;
+        on++;
+        const std::wstring longer = text.empty() ? part.name : text + L", " + part.name;
+        if (!full && c_->measure(longer + L"…", kPlain) <= r.w - 26) text = longer;
+        else full = true;
+    }
+    text = !on ? L"None" : on == possible ? L"All" : full ? text + L"…" : text;
+    if (!combo(key, r, text, enabled)) return;
+    open_.several = true;
+    open_.lines.clear();
+    for (auto& part : parts) open_.lines.push_back({part.name, *part.value && part.enabled, part.enabled, part.hint});
+}
+
+int Controls::signDrop(uint32_t key, Rect r, wchar_t symbol, float size, const Names& labels) {
+    if (sign(key, r, symbol, size, open_.id == key)) {
+        open_ = {key, r, true};
+        scrolls_[id("list.scroll")] = values_[id("list.scroll")] = 0;
+    }
+    if (passive_) return -1;
+    if (open_.id == key) {
+        open_.lines.clear();
+        for (auto& label : labels) open_.lines.push_back({label});
+    }
+    if (answered_ != key) return -1;
+    answered_ = 0;
+    return answer_;
+}
+
+// The open list. It lies above everything else.
+void Controls::list() {
+    if (!open_.id) return;
+    level_ = 2;
+    clip_ = {0, 0, w_, h_};
+    const float d = c_->line(), height = 20;
+    const int count = (int)open_.lines.size(), most = std::min(count, 16);
+    float width = open_.at.w;
+    for (auto& line : open_.lines) width = std::max(width, c_->measure(line.name, kBold) + 18);
+    width = std::min(width, 320.f);
+    Rect r{open_.at.right() - width, open_.at.bottom() - d, width, height * most + 2 * d};
+    if (r.bottom() > h_ - 6) r.y = open_.at.y - r.h + d;
+    r = c_->snap(r);
+    c_->fill(r, kDark);
+    c_->fill(r.inset(d, d), gray(0x23));
+    const Rect view = r.inset(d, d);
+    const float at = scroll(id("list.scroll"), view, height * count, view.right() - 6);
+    c_->push(view);
+    clip_ = view;
+    for (int i = 0; i < count; i++) {
+        const float top = c_->snap(view.y + i * height - at);
+        const Rect one{view.x, top, view.w - (count > most ? 6 : 0), c_->snap(view.y + (i + 1) * height - at) - top};
+        if (one.bottom() <= view.y || one.y >= view.bottom()) continue;
+        const Choice& line = open_.lines[i];
+        Touch t = touch(id("list", i), one, line.enabled);
+        if (t.hover || line.on) c_->fill(one, gray(0x1A));
+        c_->text(line.name, {one.x + 7, one.y, one.w - 10, one.h - 1}, line.on || t.hover ? kBold : kPlain, line.on ? accent_ : gray(!line.enabled ? 0x5A : t.hover ? 0xE2 : 0xCD));
+        hint(one, line.hint);
+        if (!t.clicked) continue;
+        answered_ = open_.id;
+        answer_ = i;
+        if (open_.several) continue;
+        open_.id = 0;
+        break;
+    }
+    c_->pop();
+    if (pressed_ && !open_.fresh && !r.has(x_, y_)) open_.id = 0;
+    open_.fresh = false;
+    level_ = 0;
+}
+
+float Controls::scroll(uint32_t key, Rect view, float content, float laneX) {
+    const float most = content > view.h + 1 ? content - view.h : 0;
+    float& goal = scrolls_[key];
+    if (wheel_ && reachable() && view.has(x_, y_)) goal -= wheel_ * 80;
+    goal = std::clamp(goal, 0.f, most);
+    const float at = std::min(ease(key, goal, 24), most);
+    if (most <= 0) return 0;
+    const float size = std::max(36.f, view.h * view.h / content), space = view.h - size;
+    const Rect lane{laneX, view.y, 6, view.h};
+    Touch t = touch(key + 1, lane.inset(-3, 0));
+    if (t.held) goal = std::clamp((y_ - view.y - size / 2) / space, 0.f, 1.f) * most;
+    c_->fill(lane, gray(0x24));
+    c_->fill(Rect{lane.x, view.y + space * at / most, lane.w, size}.inset(c_->line(), c_->line()), gray(0x41 + int(30 * t.glow)));
+    return at;
+}
+
+// Draws one of several pages. When another one is chosen, the old one moves out and fades while the new one comes in.
+void Controls::slide(uint32_t key, int current, Rect view, bool sideways, float seconds, const std::function<void(int)>& draw) {
+    Slide& s = slides_.try_emplace(key, Slide{current, current, 0}).first->second;
+    if (s.to != current) s = {s.to, current, time_};
+    const float t = s.from == s.to ? 1 : float(time_ - s.since) / kSecond / seconds;
+    if (t >= 1) {
+        s.from = s.to;
+        return draw(current);
+    }
+    wait_ = 0;
+    const float e = t < 0.5f ? 4 * t * t * t : 1 - std::pow(2 - 2 * t, 3.f) / 2, way = (s.to > s.from ? 1 : -1) * (sideways ? view.w : view.h);
+    // Clicks already go where everything will come to rest.
+    auto part = [&](int which, float offset, float opacity) {
+        c_->shift(sideways ? offset : 0, sideways ? 0 : offset);
+        c_->veil(opacity);
+        draw(which);
+        c_->unveil();
+        c_->shift(sideways ? -offset : 0, sideways ? 0 : -offset);
+    };
+    c_->push(view);
+    const bool passive = std::exchange(passive_, true);
+    part(s.from, -way * e, 1 - e);
+    passive_ = passive;
+    part(s.to, way * (1 - e), e);
+    c_->pop();
+}
+
+void Controls::drawHint() {
+    if (hint_.empty()) return;
+    const Font font{11};
+    const float d = c_->line();
+    float width = 0;
+    for (size_t at = 0; at <= hint_.size();) {
+        const size_t end = std::min(hint_.find(L'\n', at), hint_.size());
+        width = std::max(width, c_->measure(hint_.substr(at, end - at), font));
+        at = end + 1;
+    }
+    width = std::min(width + 2, 260.f);
+    const float height = c_->paragraph(hint_, {0, 0, width, 0}, font, kText, false);
+    Rect r{hintX_ + 10, hintY_ + 18, width + 14, height + 9};
+    if (r.right() > w_ - 4) r.x = w_ - 4 - r.w;
+    if (r.bottom() > h_ - 4) r.y = hintY_ - 8 - r.h;
+    r = c_->snap(r);
+    c_->veil(fade(id("hint"), true));
+    c_->fill(r, gray(0x45));
+    c_->fill(r.inset(d, d), gray(0x20));
+    c_->paragraph(hint_, {r.x + 7, r.y + 4, width, 0}, font, gray(0xC7));
+    c_->unveil();
+}

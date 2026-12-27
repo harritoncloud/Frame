@@ -1,0 +1,26 @@
+#include <winresrc.h>
+1 ICON "../Frame.ico"
+1 RT_MANIFEST "overlay.manifest"
+1 VERSIONINFO
+FILEVERSION 1,7,2,0
+PRODUCTVERSION 1,7,2,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Frame Overlay"
+      VALUE "FileVersion", "1.7.2"
+      VALUE "InternalName", "FrameOverlay"
+      VALUE "OriginalFilename", "FrameOverlay.exe"
+      VALUE "ProductName", "Frame"
+      VALUE "ProductVersion", "1.7.2"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

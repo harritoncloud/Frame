@@ -1,12 +1,26 @@
 ﻿<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
- <Product Id="*" Name="Frame" Language="1033" Version="1.0.0" Manufacturer="Frame" UpgradeCode="0B3557AE-0DB4-457B-BAEC-B02852DDFEC3">
+ <Product Id="*" Name="Frame" Language="1033" Version="1.7.2" Manufacturer="Frame" UpgradeCode="0B3557AE-0DB4-457B-BAEC-B02852DDFEC3">
   <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited"/>
-  <MajorUpgrade DowngradeErrorMessage="A newer version of Frame is already installed."/>
+  <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Frame is already installed."/>
   <MediaTemplate EmbedCab="yes" CompressionLevel="high"/>
   <Icon Id="Frame.ico" SourceFile="Frame.ico"/>
   <Property Id="ARPPRODUCTICON" Value="Frame.ico"/>
   <Property Id="ARPNOMODIFY" Value="1"/>
   <Property Id="DESKTOPLINK" Secure="yes"/>
+  <!-- An update keeps the desktop shortcut that somebody has chosen before. -->
+  <Property Id="EARLIERLINK" Secure="yes"><RegistrySearch Id="EarlierLink" Root="HKCU" Key="Software\Frame" Name="Shortcut" Type="raw"/></Property>
+  <SetProperty Id="DESKTOPLINK" Value="1" After="AppSearch" Sequence="first">EARLIERLINK</SetProperty>
+  <Property Id="OVERLAYFILE" Secure="yes">
+   <DirectorySearch Id="EarlierFolder" Path="[LocalAppDataFolder]Frame" Depth="0"><FileSearch Id="EarlierOverlay" Name="FrameOverlay.exe"/></DirectorySearch>
+  </Property>
+  <!-- The overlay runs all the time. It finishes a recording and closes before its files change. -->
+  <CustomAction Id="CloseOverlay" Directory="INSTALLDIR" ExeCommand="&quot;[OVERLAYFILE]&quot; --quit" Return="ignore"/>
+  <CustomAction Id="RemoveOverlay" Directory="INSTALLDIR" ExeCommand="&quot;[OVERLAYFILE]&quot; --uninstall" Return="ignore"/>
+  <CustomAction Id="StartOverlay" FileKey="OverlayExe" ExeCommand="" Return="asyncNoWait"/>
+  <InstallExecuteSequence>
+   <Custom Action="CloseOverlay" Before="InstallValidate">OVERLAYFILE AND NOT REMOVE</Custom>
+   <Custom Action="RemoveOverlay" Before="InstallValidate">OVERLAYFILE AND REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+  </InstallExecuteSequence>
   <Directory Id="TARGETDIR" Name="SourceDir">
    <Directory Id="LocalAppDataFolder">
     
@@ -15,6 +29,7 @@
       <Component Id="Integration" Guid="12622733-DA80-4412-8658-F339B7175C5B">
        <RegistryValue Root="HKCU" Key="Software\Frame" Name="Location" Value="[INSTALLDIR]" Type="string" KeyPath="yes"/>
        <Shortcut Id="StartLink" Directory="ProgramMenuFolder" Name="Frame" Target="[INSTALLDIR]Frame.exe" WorkingDirectory="INSTALLDIR" Icon="Frame.ico"/>
+       <Shortcut Id="OverlayLink" Directory="ProgramMenuFolder" Name="Frame Overlay" Target="[INSTALLDIR]FrameOverlay.exe" WorkingDirectory="INSTALLDIR" Icon="Frame.ico"/>
        <RegistryKey Root="HKCU" Key="Software\Classes\Applications\Frame.exe">
         <RegistryValue Name="FriendlyAppName" Type="string" Value="Frame"/>
         <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLDIR]Frame.exe&quot; &quot;%1&quot;"/>
@@ -49,15 +64,18 @@
      <Publish Event="EndDialog" Value="Exit">1</Publish>
     </Control>
     <Control Id="Title" Type="Text" X="22" Y="17" Width="310" Height="31" Text="{\Hero}Frame"/>
-    <Control Id="Tag" Type="Text" X="23" Y="53" Width="330" Height="20" Text="Play videos, trim clips and browse photos."/>
+    <Control Id="Tag" Type="Text" X="23" Y="53" Width="330" Height="20" Text="Record games, save the last minutes, play and trim clips."/>
     <Control Id="Line" Type="Line" X="23" Y="86" Width="324" Height="1"/>
     <Control Id="Path" Type="Text" X="23" Y="102" Width="325" Height="38" Text="Install for your account in [INSTALLDIR]"/>
     <Control Id="Desktop" Type="CheckBox" X="23" Y="149" Width="320" Height="18" Property="DESKTOPLINK" CheckBoxValue="1" Text="Create a desktop shortcut"/>
-    <Control Id="Info" Type="Text" X="23" Y="182" Width="319" Height="40" Text="Frame will appear in Start and Open with. Your default apps will stay the same."/>
+    <Control Id="Info" Type="Text" X="23" Y="182" Width="319" Height="40" Text="Frame will appear in Start and Open with. Your default apps will stay the same. The overlay starts with Windows, its settings can change that."/>
     <Control Id="Bottom" Type="Line" X="0" Y="231" Width="370" Height="1"/>
    </Dialog>
    <DialogRef Id="ErrorDlg"/><DialogRef Id="FatalError"/><DialogRef Id="FilesInUse"/><DialogRef Id="MsiRMFilesInUse"/>
    <DialogRef Id="PrepareDlg"/><DialogRef Id="ProgressDlg"/><DialogRef Id="ResumeDlg"/><DialogRef Id="UserExit"/>
+   <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open the overlay now. Later Alt + Z brings it up."/>
+   <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1"/>
+   <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="StartOverlay" Order="1">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed</Publish>
    <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999">1</Publish>
    <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg">1</Publish>
    <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg">1</Publish>
