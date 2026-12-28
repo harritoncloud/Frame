@@ -180,10 +180,47 @@ void ClipPlayer::wake() {
     SetEvent(soundNews_.get());
 }
 
+// Whoever names the parts may have rounded: every end lies where a picture begins. Needs the lock.
+void ClipPlayer::arrange() {
+    parts_.clear();
+    if (times_.empty()) return;              // that follows when the file has been read
+    auto nearest = [&](Ticks t) {
+        auto at = std::lower_bound(times_.begin(), times_.end(), t);
+        if (at == times_.end() || (at != times_.begin() && t - at[-1] < *at - t)) --at;
+        return *at;
+    };
+    for (auto& p : asked_) {
+        const Span s{nearest(p.from), nearest(p.to)};
+        if (s.to <= s.from || (!parts_.empty() && s.from < parts_.back().from)) continue;
+        if (!parts_.empty() && s.from <= parts_.back().to) parts_.back().to = std::max(parts_.back().to, s.to);
+        else parts_.push_back(s);
+    }
+}
+
+Ticks ClipPlayer::played(Ticks place) const {
+    if (parts_.empty()) return place;
+    Ticks sum = 0;
+    for (auto& p : parts_) {
+        if (place <= p.from) break;
+        sum += std::min(place, p.to) - p.from;
+    }
+    return sum;
+}
+
+Ticks ClipPlayer::placeOf(Ticks played) const {
+    if (parts_.empty()) return std::min(played, length_);
+    for (auto& p : parts_) {
+        if (played < p.to - p.from) return p.from + played;
+        played -= p.to - p.from;
+    }
+    return parts_.back().to;
+}
+
 // Goes to another place in the clip. Needs the lock.
 void ClipPlayer::jump(Ticks to, bool dragging) {
     jumps_++;
-    target_ = held_ = std::clamp<Ticks>(to, 0, length_);
+    if (playing_) to = placeOf(played(to));  // what was taken out can be looked at, but it is not played
+    target_ = held_ = length_ ? std::clamp<Ticks>(to, 0, length_) : std::max<Ticks>(to, 0);  // before the file has been read, nobody knows how long it is
     dragging_ = dragging;
     runs_ = false;
     const Ticks place = std::min(target_, last_);
@@ -221,6 +258,7 @@ void ClipPlayer::open(const std::wstring& path, bool still, Graphics& graphics, 
         still_ = still;
         adapter_ = adapter;
         state_ = Status::Opening;
+        asked_.clear();
         jump(0, false);
         target_ = held_ = from;              // how long the clip is, turns out later
         playing_ = play && !still;
@@ -243,8 +281,10 @@ void ClipPlayer::close() {
         state_ = Status::Closed;
         movie_.reset();
         length_ = last_ = 0;
+        times_.clear();
+        parts_.clear();
         width_ = height_ = 0;
-        hasSound_ = hasVoice_ = settled_ = false;
+        hasSound_ = hasVoice_ = odd_ = settled_ = false;
         shots_.clear();
         free_.clear();
         numbers_ = {};
@@ -252,6 +292,24 @@ void ClipPlayer::close() {
     seen_.clear();
     wake();
     if (width) logLine("clip: %dx%d, first picture after %.0f ms, %lld shown, %lld skipped", width, height, numbers.toFirst, numbers.shown, numbers.late);
+}
+
+void ClipPlayer::follow(std::vector<Span> parts) {
+    {
+        std::lock_guard guard(lock_);
+        if (path_.empty() || still_ || parts == asked_) return;
+        const Ticks place = placeAt(now());
+        const std::vector<Span> before = std::exchange(parts_, {});
+        asked_ = std::move(parts);
+        arrange();
+        if (parts_ == before) return;
+        // The pictures that lie ready may not be the next ones any more.
+        for (auto& s : shots_) free_.push_back(std::move(s.slot));
+        shots_.clear();
+        settled_ = false;
+        jump(place, false);
+    }
+    wake();
 }
 
 void ClipPlayer::play(bool on) {
@@ -262,7 +320,10 @@ void ClipPlayer::play(bool on) {
         if (!on) {
             held_ = placeAt(now());
             runs_ = false;
-        } else if (length_ && held_ >= length_) jump(0, false);
+        } else if (length_) {
+            const Ticks from = placeOf(held_ >= end() ? 0 : played(held_));
+            if (from != held_) jump(from, false);
+        }
     }
     wake();
 }
@@ -278,7 +339,12 @@ void ClipPlayer::seek(Ticks to, bool dragging) {
 
 ClipPlayer::Status ClipPlayer::status(Ticks at) {
     std::lock_guard guard(lock_);
-    return {state_, playing_, hasSound_, hasVoice_, placeAt(at), length_, width_, height_};
+    return {state_, playing_, hasSound_, hasVoice_, placeAt(at), length_, width_, height_, odd_};
+}
+
+int ClipPlayer::number(Ticks time) {
+    std::lock_guard guard(lock_);
+    return int(std::ranges::lower_bound(times_, time) - times_.begin());
 }
 
 ClipPlayer::Numbers ClipPlayer::numbers() {
@@ -321,8 +387,11 @@ ID2D1Bitmap* ClipPlayer::picture(Graphics& graphics, Ticks at) {
             shown_ = std::move(seen);
             old = false;
         } else {
-            std::lock_guard guard(lock_);
+            // The card is too busy to hand it over. Its place is free again, and somebody may be waiting for that.
+            std::unique_lock guard(lock_);
             if (next->opened == opened_) free_.push_back(next);
+            guard.unlock();
+            pictureNews_.notify_all();
         }
     }
     return old ? nullptr : shown_.bitmap.Get();
@@ -331,9 +400,12 @@ ID2D1Bitmap* ClipPlayer::picture(Graphics& graphics, Ticks at) {
 Ticks ClipPlayer::next() {
     std::lock_guard guard(lock_);
     const Ticks soon = now() + 4 * kMs;
-    if (!playing_ && shots_.empty()) return INT64_MAX;
-    if (shots_.empty() || (!runs_ && !shots_.front().first)) return playing_ ? soon : INT64_MAX;
-    return shots_.front().first ? 0 : since_ + shots_.front().slot->time - held_;
+    if (shots_.empty()) return playing_ ? soon : INT64_MAX;
+    const Shot& shot = shots_.front();
+    if (shot.first) return 0;
+    if (runs_) return since_ + played(shot.slot->time) - played(held_);
+    // It stands still. One that belongs to this place has only come late.
+    return shot.slot->time <= held_ ? 0 : playing_ ? soon : INT64_MAX;
 }
 
 void ClipPlayer::drawn() {
@@ -438,11 +510,16 @@ void ClipPlayer::showClip(uint64_t opened, const std::wstring& path, Card& card)
     if (!track || track->pieces.empty() || !movie->length) throw Failure{E_FAIL, "there is no video in the file"};
     const auto& pieces = track->pieces;
     std::vector<size_t> keys;
-    Ticks last = 0;                          // the time of the last picture
+    std::vector<Ticks> times;
+    Ticks last = 0, ending = 0;              // when the last picture begins and ends
     for (size_t i = 0; i < pieces.size(); i++) {
         if (pieces[i].key || !i) keys.push_back(i);
-        if (pieces[i].time < movie->length) last = std::max(last, pieces[i].time);
+        if (pieces[i].time >= movie->length) continue;
+        if (pieces[i].time >= last) last = pieces[i].time, ending = last + pieces[i].lasts;
+        if (pieces[i].time >= 0) times.push_back(pieces[i].time);
     }
+    times.push_back(ending);
+    std::ranges::sort(times);
     auto keyFor = [&](Ticks time) {
         auto after = std::upper_bound(keys.begin(), keys.end(), time, [&](Ticks t, size_t k) { return t < pieces[k].time; });
         return after == keys.begin() ? keys.front() : *(after - 1);
@@ -453,55 +530,98 @@ void ClipPlayer::showClip(uint64_t opened, const std::wstring& path, Card& card)
         movie_ = movie;
         length_ = movie->length;
         last_ = last;
+        times_ = times;
+        arrange();
         held_ = std::min(held_, length_);
+        if (playing_) target_ = held_ = placeOf(played(held_));
         width_ = track->width;
         height_ = track->height;
     }
     SetEvent(soundNews_.get());
     news_();
 
-    VideoDecoder decoder(card.device.Get(), *track);
+    auto decoder = std::make_unique<VideoDecoder>(card.device.Get(), *track);
     uint64_t jump = 0;                       // the one that is being worked on
     Ticks target = 0, since = 0;
+    std::vector<Span> parts;                 // what is played, as it was at this jump
+    size_t part = 0;                         // where the pictures come from. The number of the parts: from none of them, then they just go on
+    Ticks lower = 0, limit = INT64_MAX;      // only the pictures between these two are shown
+    size_t stop = pieces.size();             // behind the last piece that is needed for that
+    Ticks final = last;                      // when the last picture of all begins
+    bool emptying = false;                   // the last pictures of a part are leaving the decoder
     Ticks passed = 0;                        // everything before this has come out of the decoder
     bool rough = false;                      // the user is dragging: pictures on the way there are welcome
     bool fresh = true;                       // no picture has come since the jump
     bool finished = false;
+    int silent = 0;                          // pieces that were decoded before the first picture of all came out, -1 since then
     int skipped = 0;
     size_t next = 0;
     std::shared_ptr<Slot> slot;
     int slots = 0;                           // how many there are; they come one by one, because the first picture has to be quick
 
+    // The first pictures of a part can only be decoded after those behind the key frame before them. A second decoder
+    // does that in advance, while there is nothing else to do, so that one part follows the other without a pause.
+    struct {
+        std::unique_ptr<VideoDecoder> decoder;
+        Ticks from = -1;                     // the beginning of the part, -1 while there is nothing
+        size_t next = 0, stop = 0;           // the pieces that lie before it
+    } ahead;
+    auto prepare = [&] {
+        if (rough || part + 1 >= parts.size()) return false;
+        if (const Ticks from = parts[part + 1].from; ahead.from != from) {
+            if (!ahead.decoder) ahead.decoder = std::make_unique<VideoDecoder>(card.device.Get(), *track);
+            ahead.decoder->wanted = [](size_t) { return false; };
+            ahead.decoder->restart();
+            ahead.from = from;
+            ahead.next = ahead.stop = keyFor(from);
+            while (ahead.stop < pieces.size() && pieces[ahead.stop].time < from) ahead.stop++;
+        }
+        if (ahead.next >= ahead.stop) return false;
+        ahead.decoder->feed(file.get(), ahead.next++);
+        return true;
+    };
+
     // A newer jump makes the current one pointless, except that something has to be seen while the user is dragging.
     auto outdated = [&] { return stop_ || opened_ != opened || (work_ != jump && !(rough && fresh && dragging_)); };
 
+    auto within = [&](Ticks from, Ticks to) {
+        lower = from;
+        limit = to;
+        stop = pieces.size();
+        while (stop && pieces[stop - 1].time >= limit) stop--;
+    };
     auto begin = [&] {
         jump = work_;
         target = std::min(target_, last);
         rough = dragging_;
         fresh = true;
         since = now();
+        parts = parts_;
+        final = parts.empty() ? last : *std::prev(std::lower_bound(times.begin(), times.end(), parts.back().to));
+        for (part = 0; part < parts.size() && !(parts[part].from <= target && target < parts[part].to);) part++;
+        within(target, part < parts.size() ? parts[part].to : INT64_MAX);
     };
     // Whether this picture is to be shown. If the decoder is on its way to the place of a newer jump already, it just goes on.
     auto useful = [&](const Movie::Piece& p) {
         if (stop_ || opened_ != opened) return false;
         if (outdated()) {
             const Ticks to = std::min(target_, last);
-            if (finished || to < p.time || keyFor(to) >= next) {
+            if (finished || emptying || to < p.time || keyFor(to) >= next) {
                 passed = INT64_MAX;          // it is lost
                 return false;
             }
             begin();
         }
-        return p.time <= last && (p.time + p.lasts > target || (rough && now() - since >= 40 * kMs));
+        return p.time >= 0 && p.time <= last && p.time < limit && (p.time + p.lasts > lower || (rough && now() - since >= 40 * kMs));
     };
-    decoder.wanted = [&](size_t number) {
+    const std::function<bool(size_t)> wanted = [&](size_t number) {
         const auto& p = pieces[number];
         const Ticks end = p.time + p.lasts;
+        silent = -1;
         std::unique_lock guard(lock_);
         numbers_.decoded++;
         passed = std::max(passed, end);
-        if (runs_ && !fresh && p.time < last && end + 30 * kMs < placeAt(now()) && ++skipped % 10) {
+        if (runs_ && !fresh && p.time < final && played(end) + 30 * kMs < played(placeAt(now())) && ++skipped % 10) {
             numbers_.late++;                 // nobody would see it any more, but now and then something has to move, and the last one stays
             return false;
         }
@@ -511,19 +631,23 @@ void ClipPlayer::showClip(uint64_t opened, const std::wstring& path, Card& card)
                 free_.pop_back();
                 return true;
             }
-            if (slots < (decoder.width() * decoder.height() > 4'100'000 ? 6 : 8)) {
+            const int pixels = decoder->width() * decoder->height();
+            if (slots < (pixels > 16'000'000 ? 4 : pixels > 4'100'000 ? 6 : 8)) {
                 guard.unlock();
-                slot = newSlot(opened, card, decoder.width(), decoder.height());
+                slot = newSlot(opened, card, decoder->width(), decoder->height());
                 slots++;
                 return true;
             }
-            pictureNews_.wait(guard, [&] { return outdated() || !free_.empty(); });
+            guard.unlock();
+            const bool busy = prepare();
+            guard.lock();
+            if (!busy) pictureNews_.wait(guard, [&] { return outdated() || !free_.empty(); });
         }
         return false;
     };
-    decoder.made = [&](size_t number) {
+    const std::function<void(size_t)> made = [&](size_t number) {
         const auto& p = pieces[number];
-        card.draw(decoder, *slot);
+        card.draw(*decoder, *slot);
         bool tell = false;
         {
             std::lock_guard guard(lock_);
@@ -541,9 +665,10 @@ void ClipPlayer::showClip(uint64_t opened, const std::wstring& path, Card& card)
             tell = fresh || !there || !runs_;
             if (state_ == Status::Opening) {
                 state_ = Status::Open;
-                width_ = decoder.width();
-                height_ = decoder.height();
+                width_ = decoder->width();
+                height_ = decoder->height();
                 numbers_.toFirst = double(now() - openedAt_) / kMs;
+                odd_ |= decoder->bright();
             }
             fresh = false;
             since = now();
@@ -555,8 +680,27 @@ void ClipPlayer::showClip(uint64_t opened, const std::wstring& path, Card& card)
         }
     };
 
+    decoder->wanted = wanted;
+    decoder->made = made;
+    // Goes on with another part.
+    auto enter = [&](size_t which) {
+        part = which;
+        within(parts[part].from, parts[part].to);
+        if (ahead.from == lower) {
+            std::swap(decoder, ahead.decoder);
+            decoder->wanted = wanted;
+            decoder->made = made;
+            next = ahead.next;
+            ahead.from = -1;
+        } else {
+            decoder->restart();
+            next = keyFor(lower);
+        }
+        passed = lower;
+    };
+
     while (true) {
-        bool moved = false;
+        bool moved = false, late = false;
         Ticks place = -1;
         {
             std::unique_lock guard(lock_);
@@ -566,27 +710,39 @@ void ClipPlayer::showClip(uint64_t opened, const std::wstring& path, Card& card)
                 begin();
                 moved = true;
             }
-            if (runs_ && !fresh) place = placeAt(now());
+            if (runs_ && !fresh && next < pieces.size()) {
+                place = placeAt(now());
+                late = played(place) > played(pieces[next].time) + kSecond;
+            }
         }
         if (moved) {
             // What lies ahead among the same pictures is reached without starting anew.
             const size_t key = keyFor(target);
             if (finished || next <= key || passed > target) {
-                decoder.restart();
+                decoder->restart();
                 next = key;
                 passed = pieces[key].time;
             }
             finished = false;
-        } else if (next < pieces.size() && place > pieces[next].time + kSecond) {
+        } else if (late) {
             // Far behind, perhaps after a game had taken the card for itself: go on where the sound is.
+            while (part + 1 < parts.size() && place >= limit) enter(part + 1);
             if (const size_t key = keyFor(place); key > next) {
-                decoder.restart();
+                decoder->restart();
                 next = key;
             }
         }
-        if (next < pieces.size()) decoder.feed(file.get(), next++);
-        else {
-            decoder.finish();
+        // The driver says nothing about what it does not know, no pictures come, that is all.
+        if (silent >= 0 && ++silent > 100) throw Failure{E_NOTIMPL, "the card cannot decode this"};
+        if (next < stop) decoder->feed(file.get(), next++);
+        else if (part + 1 < parts.size()) {
+            emptying = true;
+            decoder->finish();
+            emptying = false;
+            enter(part + 1);
+        } else {
+            decoder->finish();
+            if (silent >= 0) throw Failure{E_NOTIMPL, "the card cannot decode this"};
             finished = true;
             std::lock_guard guard(lock_);
             if (!settled_ && work_ == jump) {
@@ -641,6 +797,7 @@ void ClipPlayer::playSound(uint64_t opened, const std::wstring& path, const Movi
         if (opened_ != opened) return;
         hasSound_ = !!all;
         hasVoice_ = !!game;
+        odd_ |= !all && movie.track(false);
     }
     news_();
 
@@ -654,14 +811,44 @@ void ClipPlayer::playSound(uint64_t opened, const std::wstring& path, const Movi
     Ticks tryAgain = 0, awake = 0;
     HRESULT complaint = S_OK;
 
+    // The parts one after the other. Where two of them meet, both are silent for an instant, so that it does not click.
+    struct Stretch { int64_t begin, from; };     // where it begins in what is played, and where that lies in the clip
+    std::vector<Stretch> stretches;
+    uint64_t arranged = 0;                       // the jump that they belong to
+    const int soft = rate / 250;
+    auto take = [&](Voice& voice, int64_t at, float* to, int frames) {
+        if (stretches.empty()) return voice.take(at, to, frames);
+        while (frames) {
+            auto next = std::ranges::upper_bound(stretches, at, {}, &Stretch::begin);
+            const Stretch& s = next[-1];         // the last one only says where it ends
+            const int n = next == stretches.end() ? frames : (int)std::min<int64_t>(frames, next->begin - at);
+            if (next == stretches.end()) std::fill_n(to, size_t(n) * channels, 0.f);
+            else {
+                voice.take(s.from + at - s.begin, to, n);
+                const int64_t in = at - s.begin, left = next->begin - at;
+                if ((in < soft && &s != &stretches.front()) || left - n < soft)
+                    for (int i = 0; i < n; i++) {
+                        float v = 1;
+                        if (&s != &stretches.front()) v = std::min(v, (in + i) / float(soft));
+                        if (next + 1 != stretches.end()) v = std::min(v, (left - i) / float(soft));
+                        for (int c = 0; c < channels; c++) to[size_t(i) * channels + c] *= v;
+                    }
+            }
+            at += n;
+            to += size_t(n) * channels;
+            frames -= n;
+        }
+    };
+    auto momentOf = [&](Ticks time) { return std::llround(double(time) * rate / kSecond); };
+
     auto fill = [&] {
         const int n = out->room();
         if (n <= 0) return;
         mix.resize(size_t(n) * channels);
-        all->take(written, mix.data(), n);
+        take(*all, written, mix.data(), n);
         if (game) {
             other.resize(mix.size());
-            game->take(written, other.data(), n);
+            take(*game, written, other.data(), n);
         }
         const float v = volume_, goal = v * v * v, step = 100.f / rate;  // half of the lane is half as loud for the ear
         for (int i = 0; i < n; i++) {
@@ -682,21 +869,26 @@ void ClipPlayer::playSound(uint64_t opened, const std::wstring& path, const Movi
 
     while (true) {
         uint64_t wanted = 0;
-        Ticks place = 0, left = 0;
+        Ticks place = 0, left = 0;               // in what is played
         bool go = false, over = false, running = false;
         {
             std::lock_guard guard(lock_);
             if (stop_ || opened_ != opened) return;
             wanted = jumps_;
-            place = placeAt(now());
+            place = played(placeAt(now()));
+            left = played(end()) - place;
             go = playing_ && arrived_ == jumps_;
-            if (go && runs_ && place >= length_) {
-                held_ = length_;
+            if (go && runs_ && left <= 0) {
+                held_ = end();
                 runs_ = playing_ = go = false;
                 over = true;
             }
-            left = length_ - place;
             running = runs_;
+            if (std::exchange(arranged, wanted) != wanted) {
+                stretches.clear();
+                for (auto& p : parts_) stretches.push_back({momentOf(played(p.from)), momentOf(p.from)});
+                if (!parts_.empty()) stretches.push_back({momentOf(played(end())), 0});
+            }
         }
         if (over) news_();
         try {
@@ -710,7 +902,7 @@ void ClipPlayer::playSound(uint64_t opened, const std::wstring& path, const Movi
                 if (std::exchange(started, false)) out->stop();
                 out->clear();
                 jump = wanted;
-                begin = written = std::llround(double(place) * rate / kSecond);
+                begin = written = momentOf(place);
                 loud = 0;                    // comes in softly
             }
             if (out && go) {
@@ -727,8 +919,8 @@ void ClipPlayer::playSound(uint64_t opened, const std::wstring& path, const Movi
                     const Ticks at = Ticks(double(begin + n) * kSecond / rate);
                     std::lock_guard guard(lock_);
                     if (opened_ == opened && jumps_ == jump && playing_) {
-                        const Ticks error = at - (held_ + when - since_);
-                        if (!runs_ || std::abs(error) > 80 * kMs) held_ = at, since_ = when;
+                        const Ticks error = at - (played(held_) + when - since_);
+                        if (!runs_ || std::abs(error) > 80 * kMs) held_ = placeOf(at), since_ = when;
                         else since_ -= error / 16;
                         runs_ = running = true;
                     }

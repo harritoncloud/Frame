@@ -357,6 +357,10 @@ void Canvas::shift(float x, float y) {
     c_->SetTransform(D2D1::Matrix3x2F::Scale(scale_, scale_) * D2D1::Matrix3x2F::Translation(shiftX_, shiftY_));
 }
 
+void Canvas::turn(float x, float y, float size, float degrees) {
+    c_->SetTransform(D2D1::Matrix3x2F::Scale(size, size, {x, y}) * D2D1::Matrix3x2F::Rotation(degrees, {x, y}) * D2D1::Matrix3x2F::Scale(scale_, scale_) * D2D1::Matrix3x2F::Translation(shiftX_, shiftY_));
+}
+
 void Canvas::veil(float opacity) {
     c_->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_ALIASED, D2D1::IdentityMatrix(), opacity), nullptr);
 }

@@ -10,11 +10,11 @@ struct Field { const char* name; Value value; int low = INT_MIN, high = INT_MAX;
 std::vector<Field> fields(Settings& s) {
     std::vector<Field> list = {
         {"fps", &s.fps, 0, 480}, {"height", &s.height, 0, 4320}, {"codec", &s.codec, 0, 2},
-        {"megabits", &s.megabits, 0, 300}, {"rateMode", &s.rateMode, 0, 1}, {"pointer", &s.pointer}, {"monitor", &s.monitor, 0, 16},
+        {"megabits", &s.megabits, 0, 400}, {"rateMode", &s.rateMode, 0, 2}, {"sharpColors", &s.sharpColors}, {"pointer", &s.pointer}, {"monitor", &s.monitor, 0, 16},
         {"replay", &s.replay}, {"replaySeconds", &s.replaySeconds, 15, 1200},
         {"systemSound", &s.systemSound}, {"systemVolume", &s.systemVolume, 0, 200}, {"microphone", &s.microphone}, {"microphoneId", &s.microphoneId},
         {"microphoneVolume", &s.microphoneVolume, 0, 400}, {"microphoneMono", &s.microphoneMono}, {"separateTracks", &s.separateTracks},
-        {"folder", &s.folder}, {"gameFolders", &s.gameFolders}, {"shotFormat", &s.shotFormat, 0, 1}, {"clipVolume", &s.clipVolume, 0, 100}, {"clipMuted", &s.clipMuted},
+        {"folder", &s.folder}, {"shotFormat", &s.shotFormat, 0, 1}, {"clipVolume", &s.clipVolume, 0, 100}, {"clipMuted", &s.clipMuted},
         {"snipMode", &s.snipMode, 0, 2}, {"snipEdit", &s.snipEdit}, {"penColor", &s.penColor, 0, 0xFFFFFF}, {"penWidth", &s.penWidth, 1, 40}, {"markerColor", &s.markerColor, 0, 0xFFFFFF}, {"markerWidth", &s.markerWidth, 8, 80},
         {"indicator", &s.indicator}, {"indicatorCorner", &s.indicatorCorner, 0, 3},
         {"messages", &s.messages}, {"messageCorner", &s.messageCorner, 0, 3}, {"messageSeconds", &s.messageSeconds, 1, 15},
@@ -22,7 +22,7 @@ std::vector<Field> fields(Settings& s) {
         {"messagesCaptured", &s.messagesCaptured},
         {"color", &s.color, 0, 0xFFFFFF},
         {"panelScale", &s.panelScale, 60, 160}, {"menuWidth", &s.panelWidth, 0, 10000}, {"menuHeight", &s.panelHeight, 0, 10000}, {"menuX", &s.panelX, -20000, 20000}, {"menuY", &s.panelY, -10000, 10000},
-        {"menuPage", &s.panelPage, 0, 3}, {"menuTab", &s.panelTab, 0, 3}, {"panelDim", &s.panelDim, 0, 90}, {"panelCaptured", &s.panelCaptured},
+        {"menuPage", &s.panelPage, 0, 4}, {"menuTab", &s.panelTab, 0, 3}, {"menuCard", &s.panelCard, 0, 2}, {"panelDim", &s.panelDim, 0, 90}, {"panelCaptured", &s.panelCaptured},
         {"stats", &s.stats}, {"statsLayout", &s.statsLayout, 0, 3}, {"statsPerLine", &s.statsPerLine, 0, 6}, {"statsFramesFirst", &s.statsFramesFirst},
         {"statsLeft", &s.statsX, 0, 10000}, {"statsTop", &s.statsY, 0, 10000}, {"statsScale", &s.statsScale, 60, 200},
         {"statsBack", &s.statsBack, 0, 100}, {"statsGlass", &s.statsGlass, 0, 100}, {"statsName", &s.statsName}, {"statsTime", &s.statsTime}, {"statsCaptured", &s.statsCaptured},
@@ -106,7 +106,7 @@ std::wstring Settings::clipFolder() const {
     return path;
 }
 
-VideoConfig Settings::video() const { return {fps, height, (Codec)codec, megabits, pointer, rateMode == 0}; }
+VideoConfig Settings::video() const { return {fps, height, (Codec)codec, megabits, pointer, (RateMode)rateMode}; }
 
 SoundConfig Settings::sound() const {
     return {systemSound, microphone, microphoneId, separateTracks, systemVolume, microphoneVolume, microphoneMono};

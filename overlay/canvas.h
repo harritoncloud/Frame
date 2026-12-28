@@ -132,6 +132,8 @@ public:
     void push(Rect clip);
     void pop();
     void shift(float x, float y);                      // moves everything that is drawn from now on, by whole pixels
+    void turn(float x, float y, float size, float degrees = 0);  // the same in another size and direction, around this point
+    void straight() { shift(0, 0); }                   // as it was before
     void veil(float opacity);                          // what follows shines through as a whole
     void unveil() { c_->PopLayer(); }
     static inline std::vector<std::wstring>* shortened = nullptr;  // checks collect here what did not fit

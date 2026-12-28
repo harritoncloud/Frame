@@ -13,12 +13,18 @@ public:
         bool sound = false, voice = false;   // whether there is any, and whether the voice can be left out
         Ticks position = 0, length = 0;
         int width = 0, height = 0;           // of the picture, 0 while it is not known
+        bool odd = false;                    // some of it is not understood here: another kind of sound, or colours for bright monitors
+    };
+    struct Span {                            // a part of the clip
+        Ticks from = 0, to = 0;
+        bool operator==(const Span&) const = default;
     };
 
     explicit ClipPlayer(std::function<void()> news);  // told from other threads that there is something new to see
     ~ClipPlayer();
     void open(const std::wstring& path, bool still, Graphics& graphics, Ticks from = 0, bool play = true);
     void close();
+    void follow(std::vector<Span> parts);    // only these are played, one after the other without a pause. They are in their order. None: the whole clip
     void play(bool on);                      // at the end of the clip it starts over
     void seek(Ticks to, bool dragging = false);  // while dragging it stays silent, and any picture on the way there is welcome
     void setVolume(float volume) { volume_ = volume; }  // 0 to 1
@@ -29,6 +35,8 @@ public:
     // After close() it is still the last one, so that it can fade away.
     ID2D1Bitmap* picture(Graphics& graphics, Ticks at = now());
     Ticks next();                            // when picture() will have a new one, as far as the clock knows
+    Ticks shown() const { return shown_.slot && shown_.slot->opened == opened_ ? shown_.slot->time : -1; }  // when the one begins that picture() has given
+    int number(Ticks time);                  // the picture that begins then, counted from 0
     void drawn();                            // what was drawn with it is on its way to the card
     void forget();                           // gives back what picture() holds
 
@@ -66,7 +74,11 @@ private:
     void sounds();
     void playSound(uint64_t opened, const std::wstring& path, const Movie& movie);
     static std::shared_ptr<Slot> newSlot(uint64_t opened, Card& card, int width, int height);
-    Ticks placeAt(Ticks at) const { return runs_ ? std::min(length_, held_ + std::max<Ticks>(0, at - since_)) : held_; }
+    Ticks played(Ticks place) const;         // how much has been played when this place is reached
+    Ticks placeOf(Ticks played) const;       // the way back. Where one part follows another, it is the beginning of the second
+    Ticks end() const { return parts_.empty() ? length_ : parts_.back().to; }
+    Ticks placeAt(Ticks at) const { return runs_ ? placeOf(played(held_) + std::max<Ticks>(0, at - since_)) : held_; }
+    void arrange();
     void jump(Ticks to, bool dragging);
     void settle();
     void wake();
@@ -87,6 +99,7 @@ private:
     uint64_t work_ = 0;                      // the last one whose picture has to be fetched
     Ticks target_ = 0;
     bool dragging_ = false;
+    std::vector<Span> asked_;                // the parts as they were named
     std::atomic<float> volume_ = 1;
     std::atomic<bool> voice_ = true;
 
@@ -94,8 +107,10 @@ private:
     Status::State state_ = Status::Closed;
     std::shared_ptr<const Movie> movie_;
     Ticks length_ = 0, last_ = 0;            // of the clip, and where its last picture begins
+    std::vector<Ticks> times_;               // when each picture begins, one after the other, and when the last one ends
+    std::vector<Span> parts_;                // what is played, from the beginning of a picture to that of another. They do not touch
     int width_ = 0, height_ = 0;
-    bool hasSound_ = false, hasVoice_ = false;
+    bool hasSound_ = false, hasVoice_ = false, odd_ = false;
     bool settled_ = false;                   // the picture that had to be fetched has come, and those after it are coming
     uint64_t arrived_ = 0;                   // the jump after which the sound may go on
     std::vector<std::shared_ptr<Slot>> free_;

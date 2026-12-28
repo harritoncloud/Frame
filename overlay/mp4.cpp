@@ -403,6 +403,20 @@ size_t packForMp4(const uint8_t* data, size_t size, Codec codec, uint8_t* to) {
     return size_t(to - begin);
 }
 
+void unpackFromMp4(const uint8_t* data, size_t size, Codec codec, Bytes& to) {
+    if (codec == Codec::AV1) {
+        for (auto& unit : splitObus(data, size)) if (unit.type != 15) to.insert(to.end(), unit.data, unit.data + unit.size);
+        return;
+    }
+    for (size_t at = 0; at + 4 < size;) {
+        const Unit unit{data + at + 4, std::min(size - at - 4, size_t(data[at]) << 24 | size_t(data[at + 1]) << 16 | size_t(data[at + 2]) << 8 | data[at + 3])};
+        at += 4 + unit.size;
+        if (!unit.size || unitType(unit, codec) == (codec == Codec::H264 ? 12 : 38)) continue;
+        to.insert(to.end(), {0, 0, 0, 1});
+        to.insert(to.end(), unit.data, unit.data + unit.size);
+    }
+}
+
 // ---------------------------------------------------------------- constant rate
 
 Padding::Padding(const VideoFormat& video) : share_(video.bitrate / 8.0 / video.rate), second_(video.bitrate / 8.0), saved_(second_), most_(video.rate) {}
@@ -739,6 +753,7 @@ void readEntry(Movie::Track& t, Reader description) {
     const uint64_t version = entry.take(2);
     entry.skip(18 + (version == 1 ? 16 : version == 2 ? 36 : 0));
     Reader r = entry.find("esds");
+    if (!r.left()) r = entry.find("wave").find("esds");   // QuickTime puts it into another box
     r.skip(4);
     // Descriptions inside descriptions, each with a kind and a length of its own.
     while (r.left() > 2) {
@@ -773,7 +788,11 @@ struct Timing {
     Ticks wait = 0, shown = 0;         // nothing before it; how long it is shown, 0 if that is not said
     uint32_t lasts = 0, size = 0, flags = 0;  // of pieces that say nothing else
     int64_t reached = 0;               // where the next fragment goes on
-    Ticks at(int64_t units) const { return units / rate * kSecond + units % rate * kSecond / rate; }
+    // Rounded down, also below 0. So nothing ever seems to last longer than until the next one begins.
+    Ticks at(int64_t units) const {
+        const int64_t whole = units / rate - (units % rate < 0);
+        return whole * kSecond + (units - whole * rate) * kSecond / rate;
+    }
 };
 
 void readTrack(Reader box, uint32_t movieRate, Movie::Track& t, Timing& timing) {
@@ -858,12 +877,21 @@ void readTrack(Reader box, uint32_t movieRate, Movie::Track& t, Timing& timing) 
         else delay = 0;
         p.time = timing.at(units + delay - timing.start) + timing.wait;
         p.lasts = (uint32_t)std::min<Ticks>(timing.at(lasts), UINT32_MAX);
+        if (!t.frame) t.rate = timing.rate, t.frame = lasts;
         p.key = all;
         units += lasts;
     }
     timing.reached = units;
     keys.skip(4);
     for (uint32_t n = keys.u32(); n && keys.left(); n--) if (const uint32_t k = keys.u32(); k && k <= t.pieces.size()) t.pieces[k - 1].key = true;
+    if (!t.video || !timing.start) return;
+    // Films that were cut elsewhere can begin between two pictures. The next one is shown at once then, as ffmpeg does it.
+    Ticks first = INT64_MAX;
+    for (auto& p : t.pieces) if (p.time >= timing.wait) first = std::min(first, p.time);
+    if (first == INT64_MAX) return;
+    first -= timing.wait;
+    for (auto& p : t.pieces) p.time -= p.time < timing.wait ? timing.wait + first : first;  // what is not shown is less than 0
+    if (timing.shown) timing.shown = std::max<Ticks>(1, timing.shown - first);
 }
 
 // A part of a recording that has not been finished.
@@ -900,6 +928,7 @@ void readFragment(Reader fragment, uint64_t begin, Movie& movie, std::vector<Tim
                 p.at = at;
                 p.time = timing.at(timing.reached + delay - timing.start) + timing.wait;
                 p.lasts = (uint32_t)std::min<Ticks>(timing.at(units), UINT32_MAX);
+                if (!movie.tracks[i].frame) movie.tracks[i].rate = timing.rate, movie.tracks[i].frame = units;
                 p.key = !(kind & 0x10000);
                 at += p.size;
                 timing.reached += units;
@@ -976,6 +1005,13 @@ Movie readMovie(HANDLE file) {
     if (movie.tracks.empty()) throw Failure{E_FAIL, "no MP4 index"};
     // While a recording runs, or after a crash, the last pieces may be known but not there yet.
     for (auto& t : movie.tracks) while (!t.pieces.empty() && t.pieces.back().at + t.pieces.back().size > end) t.pieces.pop_back();
+    // What comes before the first key frame refers to pictures that are not there.
+    for (auto& t : movie.tracks) {
+        const auto key = std::ranges::find_if(t.pieces, &Movie::Piece::key);
+        if (!t.video || key == t.pieces.end()) continue;
+        const Ticks begins = key->time;
+        for (auto& p : t.pieces) if (p.time >= 0 && p.time < begins) p.time -= begins;
+    }
     // The picture says how long it all lasts.
     for (bool video : {true, false}) {
         for (size_t i = 0; i < movie.tracks.size(); i++) {

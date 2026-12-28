@@ -1,4 +1,4 @@
-# Builds bin\FrameOverlay.exe. With -Test it builds the console checks instead and runs them side
+# Builds bin\FrameOverlay.exe and bin\FrameView.dll. With -Test it builds the console checks instead and runs them side
 # by side. They show no windows and take no hotkeys that anybody could press. -Run picks some of them, "none" only builds.
 param([switch]$Test, [string[]]$Run)
 $ErrorActionPreference = 'Stop'
@@ -34,15 +34,18 @@ foreach ($header in @(
 }
 
 $shader = "$PSScriptRoot\convert.hlsl"
+$film = "$PSScriptRoot\film.hlsl"
 $entries = @(
     @('vsScreen', 'vs_5_0', ''), @('vsPointer', 'vs_5_0', ''), @('psCopy', 'ps_5_0', ''), @('psCopyHdr', 'ps_5_0', 'psCopy'),
-    @('psScale', 'ps_5_0', ''), @('psScaleHdr', 'ps_5_0', 'psScale'), @('psLuma', 'ps_5_0', ''), @('psChroma', 'ps_5_0', ''), @('psPicture', 'ps_5_0', ''), @('psPointer', 'ps_5_0', ''))
+    @('psScale', 'ps_5_0', ''), @('psScaleHdr', 'ps_5_0', 'psScale'), @('psEnlarge', 'ps_5_0', ''), @('psLuma', 'ps_5_0', ''), @('psLumaSharp', 'ps_5_0', ''), @('psTint', 'ps_5_0', ''), @('psKeep', 'ps_5_0', ''), @('psChroma', 'ps_5_0', ''), @('psLumaLarge', 'ps_5_0', ''), @('psChromaLarge', 'ps_5_0', ''), @('psPicture', 'ps_5_0', ''), @('psPointer', 'ps_5_0', ''))
+foreach ($name in 'psStored', 'psBegin', 'psLow', 'psMoments', 'psLine', 'psColour', 'psMissing', 'psAgain', 'psSoft', 'psBand', 'psPower', 'psGain', 'psSame', 'psLower', 'psWide', 'psTallLuma', 'psTallColour') { $entries += , @($name, 'ps_5_0', '', $film) }
 foreach ($entry in $entries) {
     $out = "$work\$($entry[0]).h"
-    if ((Test-Path $out) -and (Get-Item $out).LastWriteTime -gt (Get-Item $shader).LastWriteTime) { continue }
+    $source = if ($entry[3]) { $entry[3] } else { $shader }
+    if ((Test-Path $out) -and (Get-Item $out).LastWriteTime -gt (Get-Item $source).LastWriteTime) { continue }
     $name = if ($entry[2]) { $entry[2] } else { $entry[0] }
     $define = if ($entry[2]) { @('/D', 'HDR=1') } else { @() }
-    & fxc.exe /nologo /O3 /T $entry[1] /E $name @define /Vn $entry[0] /Fh $out $shader | Out-Null
+    & fxc.exe /nologo /O3 /T $entry[1] /E $name @define /Vn $entry[0] /Fh $out $source | Out-Null
     if ($LASTEXITCODE) { throw "Shader $($entry[0]) failed" }
 }
 
@@ -60,9 +63,9 @@ if (Test-Path "$view\FvSDK_x64.lib") {
 } else { Write-Warning 'NVIDIA FrameView SDK not found: no temperature and power of the processor, no voltage of the card.' }
 
 # Compiles the sources that changed. A changed header rebuilds everything.
-function Build-Objects([string]$folder, [string]$entry, [string[]]$extra) {
+function Build-Objects([string]$folder, [string[]]$entries, [string[]]$extra) {
     New-Item -ItemType Directory -Force -Path $folder | Out-Null
-    $sources = Get-ChildItem $PSScriptRoot -Filter *.cpp | Where-Object { $_.Name -notin 'main.cpp', 'tests.cpp' -or $_.Name -eq $entry }
+    $sources = Get-ChildItem $PSScriptRoot -Filter *.cpp | Where-Object { $_.Name -notin 'main.cpp', 'view.cpp', 'tests.cpp' -or $_.Name -in $entries }
     $headers = @(Get-ChildItem $PSScriptRoot -Filter *.h) + @(Get-ChildItem $work -Filter *.h) + (Get-Item $PSCommandPath)
     $newest = ($headers | Measure-Object LastWriteTime -Maximum).Maximum
     $stale = $sources | Where-Object {
@@ -85,32 +88,23 @@ if ($Test) {
     # The later ones capture the real screen in real time, and one encoder manages about 320 pictures
     # of 2560x1440 a second for all of them.
     $waves = if ($Run) { , $Run } else {
-        @('colors', 'memory', 'tracks', 'sync 0', 'sync 1', 'sync 2', 'middle', 'crash', 'replay 0', 'replay 1', 'replay 2', 'length', 'counter', 'games', 'panel', 'snip', 'clipboard', 'keys', 'statistics', 'desktop 3'),
-        @('rate 0', 'rate 1', 'rate 2'),
-        @('clip-reader', 'clip-pictures 0', 'clip-pictures 1', 'clip-pictures 2', 'clip-pictures 3', 'clip-exact', 'clip-playing 0', 'clip-playing 1', 'clip-trouble', 'explorer', 'view', 'sensors'),
+        @('colors', 'sharp', 'enlarge', 'memory', 'tracks', 'sync 0', 'sync 1', 'sync 2', 'middle', 'crash', 'replay 0', 'replay 1', 'replay 2', 'length', 'counter', 'games', 'panel', 'nvidia', 'snip', 'clipboard', 'keys', 'statistics', 'desktop 3'),
+        @('rate 0', 'rate 1', 'rate 2', 'modes 0', 'modes 1', 'modes 2'),
+        @('clip-reader', 'clip-pictures 0', 'clip-pictures 1', 'clip-pictures 2', 'clip-pictures 3', 'clip-pictures 4', 'clip-exact', 'clip-playing 0', 'clip-playing 1', 'clip-trouble', 'explorer', 'view', 'sensors'),
+        @('clip-parts 0', 'clip-parts 1', 'clip-parts 2', 'clip-parts 3', 'cut 0', 'cut 1', 'cut 2'),
         @('follow', 'start 120', 'shots', 'foreign'),
         @('start 60', 'app')
     }
-    $bad = 0
-    foreach ($wave in $waves) {
-        $running = foreach ($part in $wave) {
-            $info = New-Object Diagnostics.ProcessStartInfo "$work\tests.exe", $part
-            $info.UseShellExecute = $false
-            $info.CreateNoWindow = $true
-            $info.RedirectStandardOutput = $true
-            $process = [Diagnostics.Process]::Start($info)
-            [pscustomobject]@{ Process = $process; Output = $process.StandardOutput.ReadToEndAsync() }
-        }
-        foreach ($item in $running) {
-            $item.Process.WaitForExit()
-            $item.Output.Result.TrimEnd()
-            if ($item.Process.ExitCode) { $bad++ }
-        }
-    }
-    exit $bad
+    & "$root\checks.ps1" "$work\tests.exe" $waves
+    exit $LASTEXITCODE
 }
 & rc.exe /nologo /fo "$work\overlay.res" "$PSScriptRoot\overlay.rc"
 if ($LASTEXITCODE) { throw 'Resources failed' }
-$objects = Build-Objects "$work\release" 'main.cpp' @('/GL')
-& link.exe /nologo /LTCG /INCREMENTAL:NO /SUBSYSTEM:WINDOWS "/OUT:$root\bin\FrameOverlay.exe" @objects @libraries /MANIFEST:NO "$work\overlay.res"
+$objects = Build-Objects "$work\release" @('main.cpp', 'view.cpp') @('/GL')
+$shared = $objects | Where-Object { $_ -notmatch '\\(main|view)\.obj$' }
+& link.exe /nologo /LTCG /INCREMENTAL:NO /SUBSYSTEM:WINDOWS "/OUT:$root\bin\FrameOverlay.exe" "$work\release\main.obj" @shared @libraries /MANIFEST:NO "$work\overlay.res"
+if ($LASTEXITCODE) { throw 'Link failed' }
+# The player shows films with the same code. Out of a library, the linker takes only what is needed for that.
+& lib.exe /nologo /LTCG "/OUT:$work\release\frame.lib" @shared
+if (!$LASTEXITCODE) { & link.exe /nologo /LTCG /INCREMENTAL:NO /DLL "/OUT:$root\bin\FrameView.dll" "/IMPLIB:$work\release\FrameView.lib" "$work\release\view.obj" "$work\release\frame.lib" @libraries /MANIFEST:NO }
 if ($LASTEXITCODE) { throw 'Link failed' }

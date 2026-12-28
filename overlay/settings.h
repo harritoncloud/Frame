@@ -15,7 +15,8 @@ struct Settings {
     int height = 0;              // 0: as the monitor
     int codec = 0;               // H.264, HEVC, AV1
     int megabits = 0;            // 0: what goes with the size, the rate and the codec
-    int rateMode = 0;            // constant, variable
+    int rateMode = 0;            // see RateMode
+    bool sharpColors = true;     // thin coloured lines stay crisp
     bool pointer = true;
     int monitor = 0;             // 0: the one in use, then by number
 
@@ -33,8 +34,7 @@ struct Settings {
     bool separateTracks = true;
 
     // Files
-    std::wstring folder;         // empty: Videos\Frame
-    bool gameFolders = true;
+    std::wstring folder;         // empty: Videos\Frame. Each game has one of its own in it
     int shotFormat = 0;          // PNG, JPEG
     int clipVolume = 100;        // of a clip that is played in the menu
     bool clipMuted = false;
@@ -59,7 +59,7 @@ struct Settings {
     int panelScale = 100;
     int panelWidth = 720, panelHeight = 430;  // before scaling
     int panelX = 0, panelY = 0;  // how far its middle is from that of the screen, in ten thousandths of the height
-    int panelPage = 0, panelTab = 0;  // where it was closed
+    int panelPage = 0, panelTab = 0, panelCard = 0;  // where it was closed
     int panelDim = 30;           // how dark the screen behind it gets, in percent
     bool panelCaptured = true;   // screenshots and recordings show it
 

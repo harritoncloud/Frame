@@ -1,5 +1,20 @@
 #include "session.h"
 
+// Measured on an RTX 4070 SUPER with its fastest preset, in 8K and in 4K: HEVC 52 and 184 pictures a second, AV1 46 and 173,
+// H.264 144 in 4K. A fifth of that stays free, because a picture that finds no room is lost.
+double mostPictures(Codec codec, int width, int height) {
+    return std::floor((codec == Codec::H264 ? 955e6 : codec == Codec::HEVC ? 1350e6 : 1220e6) / (double(width) * height));
+}
+
+VideoShape shapeOf(const VideoConfig& video, int screenWidth, int screenHeight, double refresh) {
+    const double wanted = video.height ? video.height : screenHeight, shape = double(screenWidth) / std::max(1, screenHeight);
+    const double most = VideoEncoder::widest(video.codec), height = std::min({wanted, most, std::floor(most / shape + 0.5)});  // very wide monitors reach the limit earlier
+    VideoShape s{int(std::lround(height * shape)) & ~1, int(height) & ~1, refresh};
+    if (video.fps && video.fps <= refresh * 1.01) s.fps = video.fps;
+    s.fps = std::min(s.fps, std::max(1.0, mostPictures(video.codec, s.width, s.height)));
+    return s;
+}
+
 int suggestedMegabits(Codec codec, int width, int height, double fps) {
     // Twice the frames do not need twice the bits, because neighbours look more alike.
     double value = 13 * std::pow(width * double(height) / 1e6, 0.85) * std::pow(fps / 60, 0.6);
@@ -155,16 +170,9 @@ Session::Session(HMONITOR monitor, const VideoConfig& video, const SoundConfig& 
     : monitor_(monitor), listener_(std::move(listener)), drawPointer_(video.pointer), wake_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
     desktop_ = std::make_unique<Desktop>(monitor);
     if (!desktop_->nvidia()) throw Failure{DXGI_ERROR_UNSUPPORTED, "the monitor is not connected to an NVIDIA card"};
-    int w = desktop_->seenWidth(), h = desktop_->seenHeight();
-    if (video.height && video.height < h) {
-        w = int(std::lround(double(w) * video.height / h));
-        h = video.height;
-    }
-    w &= ~1;
-    h &= ~1;
+    const double refresh = desktop_->refresh();
+    const auto [w, h, fps] = shapeOf(video, desktop_->seenWidth(), desktop_->seenHeight(), refresh);
     frame_ = 1000;
-    double refresh = desktop_->refresh(), fps = video.fps;
-    if (!video.fps || fps > refresh * 1.01) fps = refresh;
     rate_ = (uint32_t)std::lround(fps * frame_);
     interval_ = double(kSecond) * frame_ / rate_;
     megabits_ = video.megabits ? video.megabits : suggestedMegabits(video.codec, w, h, fps);
@@ -176,7 +184,7 @@ Session::Session(HMONITOR monitor, const VideoConfig& video, const SoundConfig& 
     config.rate = rate_;
     config.frame = frame_;
     config.bitrate = (uint32_t)megabits_ * 1'000'000u;
-    config.constant = video.constant;
+    config.mode = video.mode;
     // A game may keep the card busy, so half of what the encoder can do is the limit for the better preset.
     config.preset = w * double(h) * fps > 600e6 ? 2 : 4;
     converter_ = std::make_unique<Converter>(desktop_->device(), w, h);
@@ -188,8 +196,8 @@ Session::Session(HMONITOR monitor, const VideoConfig& video, const SoundConfig& 
     sound_ = std::make_unique<SoundRecorder>(origin_, sound, [this](int track, SoundPacket&& packet) {
         listener_.sound(track, packet, packetTime(origin_, packet.number));
     });
-    static const char* names[] = {"H.264", "HEVC", "AV1"};
-    logLine("session: %dx%d at %.3f fps, %s, %s%d Mbit/s, monitor %.3f Hz", w, h, fps, names[(int)video.codec], video.constant ? "constant " : "", megabits_, refresh);
+    static const char *names[] = {"H.264", "HEVC", "AV1"}, *modes[] = {"CBR", "VBR", "ABR"};
+    logLine("session: %dx%d at %.3f fps, %s, %s %d Mbit/s, monitor %.3f Hz", w, h, fps, names[(int)video.codec], modes[(int)video.mode], megabits_, refresh);
     thread_ = std::thread([this] { capture(); });
 }
 
@@ -201,8 +209,8 @@ Session::~Session() {
     encoder_.reset();
     sound_.reset();
     auto s = statistics();
-    logLine("session ended: %lld screen images, %lld frames, %lld skipped (%lld stalled), %lld repeated, %lld spared, screen delay %.2f ms, longest wait %.1f ms, off the beat %.0f %%, up to %zu pictures in the encoder",
-            s.images, s.frames, s.skipped, s.stalled, s.repeated, s.spared, s.delay, s.lateness, s.wander * 100, deepest);
+    logLine("session ended: %lld screen images, %lld frames, %lld skipped (%lld stalled), %lld repeated, %lld of %lld new with a game or a recording, screen delay %.2f ms, longest wait %.1f ms, off the beat %.0f %%, up to %zu pictures in the encoder",
+            s.images, s.frames, s.skipped, s.stalled, s.repeated, s.fresh, s.live, s.delay, s.lateness, s.wander * 100, deepest);
 }
 
 void Session::setActive(bool active) {
@@ -242,7 +250,7 @@ void Session::draw() {
         converter_->setPointer(desktop_->shape());
         appliedShape_ = desktop_->shapeVersion();
     }
-    converter_->toNv12(image, drawPointer_ ? desktop_->pointer() : nullptr, to->luma.Get(), to->chroma.Get());
+    converter_->toNv12(image, drawPointer_ ? desktop_->pointer() : nullptr, to->luma.Get(), to->chroma.Get(), sharp_);
     picture_ = to;
     taken_ = false;
 }
@@ -251,11 +259,10 @@ void Session::draw() {
 void Session::take(double due) {
     int64_t index = std::llround((due - origin_) / interval_);
     if (index <= last_) return;  // the monitor runs a little faster than its stated rate
-    if (taken_) {
-        const bool spared = sparing_ && index < last_ + rate_ / frame_ / 4;
+    {
         std::lock_guard guard(statisticsLock_);
-        (spared ? stats_.spared : stats_.repeated)++;
-        if (spared) return;
+        stats_.repeated += taken_;
+        if (!sparing_) stats_.live++, stats_.fresh += !taken_;
     }
     moments_.push_back({picture_, index, due, !taken_});
     taken_ = true;
@@ -269,7 +276,7 @@ bool Session::send() {
     for (auto& m : moments_) {
         Ticks wanted = keyFrom_;
         const bool asked = momentOf(m.index) >= wanted && keyFrom_.compare_exchange_strong(wanted, INT64_MAX);
-        // The encoder makes one every second by itself, but it does not count what is left out.
+        // The encoder makes one every second by itself, but it does not count moments that were skipped.
         const bool key = asked || m.index >= key_ + second;
         const bool sent = encoder_->submit(m.picture, m.index, key);
         if (sent && key) key_ = m.index;
@@ -285,12 +292,14 @@ bool Session::send() {
     return any;
 }
 
-// There are two ways to look at the monitor. Usually the thread sleeps and looks once for every moment of the output,
-// just when the right image is there. Every time the card turns from the game to this program costs FPS, however short
-// the work is, so there shall be no more of that than necessary: one piece of work for an output frame, and none for
-// images and moves of the mouse in between.
+// There are two ways to look at the monitor. The thrifty one is for the desktop: the thread sleeps and looks once for
+// every moment of the output, just when the right image is there. That is one piece of work for an output frame, and none
+// for images and moves of the mouse in between.
 // The other way is to wait for whatever happens. It is for somebody who wants to be told of every image, and for a
-// screen on which nothing moves. Then several moments are dealt with at once.
+// screen on which nothing moves. Then several moments are dealt with at once. Above all it is for games and recordings:
+// a game leaves the card little time, and what is drawn here has to be finished before the next image, or Windows leaves
+// that one out. Whoever begins only halfway between two images loses every second one. In CS2 that made 72 different
+// pictures a second instead of 120.
 void Session::capture() {
     ComThread com;
     ThreadBoost boost(L"Capture", L"Frame screen capture");
@@ -340,11 +349,13 @@ void Session::capture() {
                     nextOpen = t + 100 * kMs;
                 }
             }
-            const bool every = everyImage_ && listener_.screen, follow = every || !clock || quiet >= kQuiet, open = desktop_->isOpen();
+            const bool every = everyImage_ && listener_.screen, open = desktop_->isOpen();
+            const bool eager = !sparing_ && t - shown < 100 * kMs;  // somebody plays or records, and images keep coming
+            const bool follow = every || eager || !clock || quiet >= kQuiet;
             Desktop::Arrival news;
-            if (!open) Sleep(5);
+            if (!open) Sleep(sparing_ ? 20 : 5);  // the lock screen can stay for hours
             else if (follow) {
-                const Ticks until = clock && !sparing_ ? Ticks(due + 2 * interval_) + kPatience : t + 100 * kMs;
+                const Ticks until = clock ? Ticks(due + (sparing_ ? 3 : 2) * interval_) + kPatience : t + 100 * kMs;  // the encoder has room for a few at once
                 news = desktop_->wait((DWORD)std::clamp<Ticks>((until - t + kMs - 1) / kMs, 0, 100));
             } else {
                 // Images come with the beat of the monitor. Halfway between two of them neither the alarm nor this thread
@@ -390,7 +401,12 @@ void Session::capture() {
                 stats_.wander = wander;
                 if (follow) stats_.delay += (double(t - news.time) / kMs - stats_.delay) / std::min<int64_t>(stats_.images, 200);
             }
-            const bool changed = news.image || (drawPointer_ && desktop_->pointerChanges() != pointer);
+            bool changed = news.image || (drawPointer_ && desktop_->pointerChanges() != pointer);
+            if (changed && !news.image && eager && (!taken_ || t - shown < 1.5 * beat)) {
+                // The next image is about to come and brings the pointer along. If none does, all of the screen is fetched again.
+                changed = false;
+                if (!missed_) missed_ = t;
+            }
             if (changed) draw();
             if (!clock) {
                 // The grid of output moments never moves, so frames after a pause fit it too.
@@ -423,8 +439,11 @@ void Session::capture() {
                 shot.copy.Reset();
                 shotDone(std::move(pixels));
             }
-            // A fast mouse reports a thousand moves a second. Images never come this close to each other.
-            if (every && news.pointer) alarm.sleepUntil(t + Ticks(std::min(interval_, beat) / 2));
+            // A fast mouse reports a thousand moves a second. No image comes before the next beat of the monitor.
+            if ((every || eager) && news.pointer) {
+                const double next = wander < 0.1 ? shown + std::ceil((t - shown) / beat) * beat : t + beat / 2;
+                alarm.sleepUntil(Ticks(std::min(next, t + interval_)));
+            }
         }
     } catch (const Failure& f) {
         logLine("session failed: %s %08lx", f.what.c_str(), f.code);

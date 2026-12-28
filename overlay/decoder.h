@@ -5,6 +5,9 @@
 #include "dynlink_cuda.h"
 #include "dynlink_nvcuvid.h"
 
+// The card for work in the background: whatever else is to be drawn comes first.
+ComPtr<ID3D11Device> nvidiaDevice();
+
 // Decodes the video of a file, one picture after the other, with the graphics card. The driver reads what the data say
 // and Direct3D has the pictures made. CUDA would do both, but a program that has once started it never gets rid of it
 // again, and it takes three times as long to begin.
@@ -25,6 +28,7 @@ public:
     int width() const { return width_; }  // of what is to be seen, 0 until the first picture has come
     int height() const { return height_; }
     const Look& look() const { return look_; }
+    bool bright() const { return bright_; }  // the colours are made for bright monitors, here they come out dull
     ID3D11ShaderResourceView* luma() const { return shown_->luma.Get(); }
     ID3D11ShaderResourceView* chroma() const { return shown_->chroma.Get(); }
     VideoDecoder(const VideoDecoder&) = delete;
@@ -72,7 +76,8 @@ private:
     unsigned codedWidth_ = 0, codedHeight_ = 0, sequenceWidth_ = 0, sequenceHeight_ = 0, pictures_ = 0;
     int width_ = 0, height_ = 0, errors_ = 0;
     Look look_{};
-    bool begins_ = true;
+    bool begins_ = true, bright_ = false;
+    int kind_ = 0, entries_ = 0;          // HEVC: of the last unit with a picture, and the key frames since the restart, at most 2
     std::vector<uint32_t> order_, rank_;  // the pictures as they are shown, and where each one is among them
     Bytes data_;
     std::optional<Failure> failure_;

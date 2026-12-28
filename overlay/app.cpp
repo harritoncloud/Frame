@@ -1,6 +1,7 @@
 // Ties everything together: the engine that records, the menu, the things shown over the game,
 // hotkeys, the notification area and whatever Windows has to tell.
 #include "app.h"
+#include "desktop.h"
 #include "games.h"
 #include "panel.h"
 #include "shell.h"
@@ -11,8 +12,8 @@
 
 namespace {
 
-constexpr UINT kTrayMessage = WM_APP + 1, kEngineMessage = WM_APP + 2, kLibraryMessage = WM_APP + 3, kFactsMessage = WM_APP + 4, kClipMessage = WM_APP + 5, kPackedMessage = WM_APP + 6, kKeysMessage = WM_APP + 7;
-constexpr UINT_PTR kTick = 1, kLeave = 2, kFront = 3, kSave = 4, kHud = 5, kClips = 6, kUnseen = 7, kShotDone = 8, kCount = 9, kRest = 10;
+constexpr UINT kTrayMessage = WM_APP + 1, kEngineMessage = WM_APP + 2, kLibraryMessage = WM_APP + 3, kFactsMessage = WM_APP + 4, kClipMessage = WM_APP + 5, kPackedMessage = WM_APP + 6, kKeysMessage = WM_APP + 7, kNvidiaMessage = WM_APP + 8;
+constexpr UINT_PTR kTick = 1, kLeave = 2, kFront = 3, kSave = 4, kHud = 5, kClips = 6, kUnseen = 7, kShotDone = 8, kCount = 9, kRest = 10, kReturn = 11;
 enum Command { kPanelCommand = 1, kRecordCommand, kSaveCommand, kShotCommand, kStatsCommand, kReplayCommand, kMicCommand, kSnipCommand, kFolderCommand, kLogCommand, kQuitCommand };
 
 // What takes a moment to find out, collected on another thread.
@@ -109,7 +110,7 @@ private:
     void tellExplorer();
     void explorerCame(const Hotkey& key, bool restarted);
     void command(int id);
-    void unseen(bool menu, std::function<void()> action);
+    void unseen(std::function<void()> action);
     void shoot();
     void onEvent(const EngineEvent& event);
     void say(const Message& message);
@@ -126,7 +127,7 @@ private:
     HMONITOR monitor() const;
 
     // The scissors.
-    void snip(bool menu);
+    void snip();
     void cut(Picture&& picture, HMONITOR monitor);
     std::optional<Picture> piece();
     void copy();
@@ -135,7 +136,8 @@ private:
     bool cutting() const { return open_ && open_ == snip_.get(); }
 
     // The window that covers the monitor, for the menu or for the scissors.
-    void openPanel(std::optional<Panel::Page> page = {});  // where it was closed, or at this page
+    void openPanel(std::optional<Panel::Page> page = {}, HMONITOR where = nullptr);  // as it was closed, or at this page. On the monitor in use, or on this one
+    void comeBack();
     bool prepareLayer(HMONITOR monitor);
     void present(Controls& what);
     void closePanel(bool backToGame);
@@ -157,8 +159,6 @@ private:
     void change(const Settings& settings) override;
     void record() override;
     void saveReplay() override { engine_->saveReplay(); }
-    void screenshot() override { withoutPanel([this] { shoot(); }); }
-    void snip() override { snip(true); }
     void taken() override { copy(); }
     void keep(bool ask) override;
     void again(int seconds) override;
@@ -171,6 +171,9 @@ private:
     void listen(bool on) override;
     void grabKeys(bool on) override;
     void takeKeys(int key) override;
+    void watchNvidia(bool on) override;
+    void setNvidia(const NvidiaSettings& s) override { if (nvidia_) nvidia_->set(s); }
+    void keepMode(bool keep) override { if (nvidia_) nvidia_->decide(keep); }
     void close() override { closePanel(true); }
     bool watch(const ClipFile& file, Ticks from, bool play) override;
     void leave() override { clip_->close(); }
@@ -216,6 +219,10 @@ private:
     std::unique_ptr<Snip> snip_;             // stays until its window has gone
     Controls* open_ = nullptr;               // which of the two is to be seen
     std::map<std::wstring, ComPtr<ID2D1Bitmap1>> bitmaps_;
+    NvidiaDriver* driver_ = nullptr;
+    bool hasNvidia_ = false, watching_ = false;  // the driver is there, its page is seen
+    std::unique_ptr<Nvidia> nvidia_;         // from the first look at its page
+    std::wstring screen_, back_;             // the monitor on which that is, and where the menu comes back when the screen has changed
     std::unique_ptr<ClipPlayer> clip_;       // from the first one that is looked at
     bool pictured_ = false;                  // its picture is somewhere in the menu
     std::function<void()> unseen_;           // waits for the screen without the message
@@ -253,6 +260,9 @@ int App::run(HINSTANCE instance, const AppOptions& options) {
     static KeySystem none;
     static WindowsKeys windows;
     keys_ = options.keys ? options.keys : quiet_ ? &none : &windows;
+    static NvidiaDriver absent;
+    driver_ = options.nvidia ? options.nvidia : quiet_ ? &absent : &NvidiaDriver::real();
+    hasNvidia_ = driver_->there();
     theApp = this;
     const bool fresh = GetFileAttributesW((dataFolder() + L"\\settings.ini").c_str()) == INVALID_FILE_ATTRIBUTES;
     settings_.load();
@@ -321,6 +331,7 @@ int App::run(HINSTANCE instance, const AppOptions& options) {
     library_.reset();
     engine_.reset();
     sensors_.reset();
+    nvidia_.reset();
     logLine("ended");
     return 0;
 }
@@ -392,6 +403,10 @@ LRESULT App::handle(UINT message, WPARAM w, LPARAM l) {
             return 0;
         }
         case kClipMessage: dirty_ = true; return 0;
+        case kNvidiaMessage:
+            dirty_ = true;
+            if (nvidia_ && nvidia_->refused()) say({Message::Warning, L"The NVIDIA driver refused", L"Details are in the log"});
+            return 0;
         case kPackedMessage: {
             std::unique_ptr<Packed> packed((Packed*)l);
             if (packed->number < copied_) return 0;  // a newer one was faster
@@ -425,6 +440,7 @@ LRESULT App::handle(UINT message, WPARAM w, LPARAM l) {
                 KillTimer(window_, kUnseen);
                 if (auto action = std::exchange(unseen_, nullptr)) action();
             } else if (w == kCount) countDown();
+            else if (w == kReturn) comeBack();
             else if (w == kShotDone) {
                 KillTimer(window_, kShotDone);
                 if (hud_) hud_->hush(false);
@@ -439,7 +455,9 @@ LRESULT App::handle(UINT message, WPARAM w, LPARAM l) {
         case WM_DISPLAYCHANGE:
             engine_->displayChanged();
             lookAtMonitor();
+            if (open_ == panel_.get() && nvidia_ && nvidia_->changing()) back_ = screen_;
             if (open_) closePanel(false);
+            if (!back_.empty()) SetTimer(window_, kReturn, 500, nullptr);  // more changes may follow
             return 0;
         case WM_POWERBROADCAST:
             if (w == PBT_APMSUSPEND) engine_->suspend(true);
@@ -512,7 +530,7 @@ void App::command(int id) {
         case kRecordCommand: engine_->toggleRecording(); break;
         case kSaveCommand: engine_->saveReplay(); break;
         case kShotCommand: shoot(); break;
-        case kSnipCommand: snip(false); break;
+        case kSnipCommand: snip(); break;
         case kStatsCommand: {
             Settings s = settings_;
             s.stats = !s.stats;
@@ -540,18 +558,15 @@ void App::command(int id) {
 }
 
 // Messages can be seen in recordings, but they shall not get into a screenshot. Windows takes them out of all
-// pictures of the screen for a moment, the monitor itself goes on showing them. The menu does the same if it has to.
-void App::unseen(bool menu, std::function<void()> action) {
-    const bool message = hud_ && hud_->hush(true);
-    menu = menu && open_ && settings_.panelCaptured;
-    if (menu) layer_->setCaptured(false);
-    if (!message && !menu) return action();
+// pictures of the screen for a moment, the monitor itself goes on showing them.
+void App::unseen(std::function<void()> action) {
+    if (!hud_ || !hud_->hush(true)) return action();
     unseen_ = std::move(action);
     SetTimer(window_, kUnseen, 40, nullptr);
 }
 
 void App::shoot() {
-    unseen(false, [this] {
+    unseen([this] {
         engine_->screenshot();
         SetTimer(window_, kShotDone, 400, nullptr);
     });
@@ -808,8 +823,10 @@ void App::present(Controls& what) {
     ClipCursor(nullptr);  // games lock the pointer into their window
 }
 
-void App::openPanel(std::optional<Panel::Page> page) {
-    if (open_ || done_ || !prepareGraphics() || !prepareLayer(monitor())) return;
+void App::openPanel(std::optional<Panel::Page> page, HMONITOR where) {
+    KillTimer(window_, kReturn);
+    back_.clear();
+    if (open_ || done_ || !prepareGraphics() || !prepareLayer(where ? where : monitor())) return;
     lookAtMonitor();
     counting_ = !Sensors::tryCounting() || mayCountFrames();
     library_->open(settings_.clipFolder());
@@ -818,6 +835,11 @@ void App::openPanel(std::optional<Panel::Page> page) {
     if (page) panel_->opened(*page);
     else panel_->opened();
     present(*panel_);
+}
+
+// The menu has closed because it has changed the screen itself. The user is not done with it: a new resolution waits for an answer.
+void App::comeBack() {
+    if (!back_.empty() && !nvidia_->state().busy) openPanel({}, monitorOf(back_));
 }
 
 void App::fitPanel() {
@@ -986,13 +1008,13 @@ bool App::panelMessage(UINT message, WPARAM w, LPARAM l, LRESULT& result) {
 
 // ---------------------------------------------------------------- the scissors
 
-// The screen stands still, and the user cuts a piece out of it. The menu may be in the picture unless it was the one to ask.
-void App::snip(bool menu) {
+// The screen stands still, and the user cuts a piece out of it. The menu may be in the picture.
+void App::snip() {
     KillTimer(window_, kCount);
     count_ = 0;
     if (cutting()) return closePanel(true);
     if (!prepareGraphics()) return;
-    unseen(menu, [this] {
+    unseen([this] {
         POINT at{};
         GetCursorPos(&at);
         const HMONITOR monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
@@ -1001,7 +1023,6 @@ void App::snip(bool menu) {
         if (hud_) hud_->hush(false);
         logLine("scissors: a picture of the screen after %.0f ms", double(now() - begin) / kMs);
         if (picture) return cut(std::move(*picture), monitor);
-        if (open_) layer_->setCaptured(settings_.panelCaptured);
         say({Message::Warning, L"The screen gave no picture"});
     });
 }
@@ -1092,7 +1113,7 @@ void App::again(int seconds) {
 void App::countDown() {
     KillTimer(window_, kCount);
     if (done_ || dialog_) return;
-    if (!count_) return snip(false);
+    if (!count_) return snip();
     say({Message::Picture, L"Snip in " + spanText(count_), {}, {}, Message::Always, false, count_ > 1 ? 2 : 0.7, true});
     count_--;
     SetTimer(window_, kCount, 1000, nullptr);
@@ -1118,6 +1139,8 @@ PanelData App::look() {
     if (ear_) level_ = std::max(ear_->peak(), level_ * 0.86f);
     d.microphoneLevel = level_;
     if (clip_) d.clip = clip_->status();
+    if (nvidia_) d.nvidia = nvidia_->state();
+    else d.nvidia.there = hasNvidia_;
     // Where the statistics are, in the units of the menu, whose window covers the whole monitor.
     const RECT s = hud_->statisticsHeld(), &r = layer_->area();
     if (s.right > s.left) {
@@ -1265,6 +1288,16 @@ void App::takeKeys(int i) {
         const bool good = keys->restart([&] { SendMessageTimeoutW(window, kKeysMessage, 0, 0, SMTO_NORMAL, 3000, nullptr); });
         PostMessageW(window, kKeysMessage, good ? 1 : 2, MAKELPARAM(key.modifiers, key.key));
     });
+}
+
+// The driver is asked anew whenever its page comes into sight, because NVIDIA's own panel may have been used in between.
+void App::watchNvidia(bool on) {
+    if (on == watching_) return;
+    watching_ = on;
+    if (!on) return nvidia_->rest();
+    if (!nvidia_) nvidia_ = std::make_unique<Nvidia>(*driver_, [window = window_] { PostMessageW(window, kNvidiaMessage, 0, 0); });
+    screen_ = deviceOf(MonitorFromRect(&layer_->area(), MONITOR_DEFAULTTONEAREST));
+    nvidia_->look(screen_);
 }
 
 void App::quit() {

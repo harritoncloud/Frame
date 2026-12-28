@@ -97,12 +97,14 @@ VideoEncoder::VideoEncoder(ID3D11Device* device, const Config& config, std::func
         // but they cost FPS in the game, too.
         setup.frameIntervalP = 1;
         auto& rc = setup.rcParams;
-        rc.rateControlMode = config.constant ? NV_ENC_PARAMS_RC_CBR : NV_ENC_PARAMS_RC_VBR;
+        const bool constant = config.mode == RateMode::Constant, average = config.mode == RateMode::Average;
+        auto times = [&](int halves) { return uint32_t(std::min<uint64_t>(uint64_t(config.bitrate) * halves / 2, 800'000'000)); };
+        rc.rateControlMode = constant ? NV_ENC_PARAMS_RC_CBR : NV_ENC_PARAMS_RC_VBR;
         rc.averageBitRate = config.bitrate;
-        rc.maxBitRate = config.constant ? config.bitrate : uint32_t(std::min<uint64_t>(uint64_t(config.bitrate) * 3 / 2, 800'000'000));
+        rc.maxBitRate = constant ? config.bitrate : times(average ? 5 : 3);
         rc.vbvBufferSize = rc.maxBitRate;  // a second, so that a key frame can take what it needs from the pictures after it
         rc.vbvInitialDelay = 0;
-        rc.strictGOPTarget = config.constant;  // otherwise a second of fast motion may take an eighth more than its share
+        rc.strictGOPTarget = constant;  // otherwise a second of fast motion may take an eighth more than its share
         rc.enableLookahead = 0;
         rc.lookaheadDepth = 0;
         // Adaptive quantisation and a second pass do not run on the encoder but on the part of the card that draws
@@ -112,7 +114,7 @@ VideoEncoder::VideoEncoder(ID3D11Device* device, const Config& config, std::func
         // Nobody sees what a still finer picture would add. With a variable rate calm scenes get by with a part
         // of the bits, and scenes in motion never come near this limit. A constant rate is spent on every detail.
         const uint32_t finest = config.codec == Codec::AV1 ? 24 : 15;
-        rc.enableMinQP = !config.constant;
+        rc.enableMinQP = config.mode == RateMode::Variable;
         rc.minQP = {finest, finest, finest};
 
         auto describe = [](NV_ENC_CONFIG_H264_VUI_PARAMETERS& vui) {
@@ -188,8 +190,9 @@ VideoEncoder::VideoEncoder(ID3D11Device* device, const Config& config, std::func
         format_.height = config.height;
         format_.rate = config.rate;
         format_.frame = config.frame;
-        format_.bitrate = config.constant ? config.bitrate : 0;
+        format_.bitrate = constant ? config.bitrate : 0;
         format_.headers = std::move(header);
+        room_ = std::clamp<size_t>(size_t(400e6 / (config.width * config.height * 1.5)), 4, 16);  // one in 8K takes 50 megabytes
 
         addInput();
         addOutput();
@@ -286,7 +289,7 @@ VideoEncoder::Input* VideoEncoder::input() {
         } else if (!best || one.drawn > best->drawn) best = &one;
     }
     if (!best) {
-        if (inputs_.size() == kMost) return nullptr;
+        if (inputs_.size() >= room_) return nullptr;
         try {
             addInput();
         } catch (const Failure&) { return nullptr; }
@@ -306,7 +309,7 @@ bool VideoEncoder::submit(Input* picture, int64_t index, bool key) {
         std::lock_guard guard(ring_);
         const size_t inside = size_t(sent_ - received_);
         if (inside == outputs_.size()) {
-            if (inside == kMost) return false;
+            if (inside >= room_) return false;
             try {
                 addOutput();
             } catch (const Failure&) { return false; }
@@ -356,7 +359,7 @@ void VideoEncoder::wake() {
     SetEvent(outputs_.front()->ready.get());
 }
 
-void VideoEncoder::drain() {
+void VideoEncoder::drain(DWORD patience) {
     if (stopping_.exchange(true)) return;
     if (!failed_ && sent_) {
         NV_ENC_PIC_PARAMS last{NV_ENC_PIC_PARAMS_VER};
@@ -366,11 +369,16 @@ void VideoEncoder::drain() {
         if (status) logLine("encoder flush: %d", status);
     }
     if (failed_ || received_ == sent_) wake();
-    // A game may keep the card busy for a while.
-    if (WaitForSingleObject(collector_.native_handle(), 4000) == WAIT_TIMEOUT) {
+    // A game may keep the card busy for a while. As long as something comes now and then, the rest will come, too.
+    for (uint64_t before = received_; WaitForSingleObject(collector_.native_handle(), patience) == WAIT_TIMEOUT;) {
+        if (const uint64_t now = received_; now != before) {
+            before = now;
+            continue;
+        }
         logLine("encoder output never arrived");
         failed_ = true;
         wake();
+        break;
     }
     collector_.join();
 }

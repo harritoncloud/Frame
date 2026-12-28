@@ -9,9 +9,13 @@ struct VideoConfig {
     Codec codec = Codec::H264;
     int megabits = 0;    // 0: chosen from size, rate and format
     bool pointer = true;
-    bool constant = true;  // the same rate for calm and for busy scenes
+    RateMode mode = RateMode::Constant;
     bool operator==(const VideoConfig&) const = default;
 };
+// What becomes of these wishes on a monitor. It has no more pictures to give than it shows, and the encoder has its limits.
+struct VideoShape { int width = 0, height = 0; double fps = 0; };
+VideoShape shapeOf(const VideoConfig& video, int screenWidth, int screenHeight, double refresh);
+double mostPictures(Codec codec, int width, int height);  // a second, that the encoder makes beside a game
 // The bitrate that goes with the settings, in megabits per second.
 int suggestedMegabits(Codec codec, int width, int height, double fps);
 
@@ -48,9 +52,11 @@ public:
     Ticks interval() const { return (Ticks)interval_; }
     void setActive(bool active);  // while inactive nothing is captured
     void watch(bool everyImage) { everyImage_ = everyImage; }  // costs more, because the thread wakes up for each of them
-    // Pictures that only repeat the one before are left out but for a few a second. The rate is not even any more, but while
-    // nothing moves the card can rest.
+    // For the desktop: the thread looks at the monitor only when it needs a picture. Beside a game that needs all of the card
+    // this way loses pictures. Without it every picture of the monitor is taken the moment it comes. The output is as even
+    // either way, a picture that is still the same is repeated: programs that edit films want a constant rate.
     void setSparing(bool sparing) { sparing_ = sparing; }
+    void setSharp(bool sharp) { sharp_ = sharp; }  // thin coloured lines, see Converter::toNv12
     // The first picture from this moment on can be decoded without the ones before it.
     void requestKey(Ticks from);
     void applySound(const SoundConfig& config) { sound_->apply(config); }
@@ -60,7 +66,7 @@ public:
 
     struct Statistics {
         int64_t images = 0, frames = 0, repeated = 0;
-        int64_t spared = 0;   // repeated ones that were left out
+        int64_t live = 0, fresh = 0;  // the frames while somebody played or recorded, and those of them that show something new
         int64_t skipped = 0;  // frames that are missing in the output
         int64_t stalled = 0;  // those of them that passed while this program did not get to run; for the others the encoder had no room
         double delay = 0;     // average time from the screen to this program, ms
@@ -95,7 +101,7 @@ private:
     Ticks missed_ = 0;                  // since when it is out of date, because the encoder was behind
     struct Moment { VideoEncoder::Input* picture; int64_t index; double due; bool fresh; };
     std::vector<Moment> moments_;       // on their way to the encoder
-    std::atomic<bool> active_ = true, stop_ = false, everyImage_ = false, sparing_ = false;
+    std::atomic<bool> active_ = true, stop_ = false, everyImage_ = false, sparing_ = false, sharp_ = true;
     std::atomic<Ticks> keyFrom_ = INT64_MAX;
     Handle wake_;
     std::mutex snapshotLock_, statisticsLock_;

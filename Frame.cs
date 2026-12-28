@@ -12,49 +12,6 @@ using System.Threading.Tasks;
 using System.Linq;
 using P=System.IntPtr;
 
-class VLC {
- const string dll="libvlc.dll";
- [DllImport(dll)] static extern P libvlc_new(int n,P[] args);
- // VLC looks into all of its plugins at every start, unless it finds a list of them. The first start writes it.
- public static P Open(){
-  if(File.Exists(Path.Combine(Application.StartupPath,@"plugins\plugins.dat")))return libvlc_new(0,null);
-  P option=Marshal.StringToHGlobalAnsi("--reset-plugins-cache");
-  try{return libvlc_new(1,new[]{option});}finally{Marshal.FreeHGlobal(option);}
- }
- [DllImport(dll)] public static extern P libvlc_media_player_new(P v);
- [DllImport(dll)] public static extern void libvlc_media_player_set_video_title_display(P p,int position,uint timeout);
- [DllImport(dll)] public static extern void libvlc_media_add_option(P media,byte[] option);
- [DllImport(dll)] public static extern P libvlc_media_new_path(P v,byte[] name);
- [DllImport(dll)] public static extern void libvlc_media_player_set_media(P p,P m);
- [DllImport(dll)] public static extern void libvlc_media_release(P m);
- [DllImport(dll)] public static extern void libvlc_media_player_set_hwnd(P p,P hwnd);
- [DllImport(dll)] public static extern int libvlc_media_player_play(P p);
- [DllImport(dll)] public static extern void libvlc_media_player_stop(P p);
- [DllImport(dll)] public static extern void libvlc_media_player_set_pause(P p,int paused);
- [DllImport(dll)] public static extern void libvlc_media_player_pause(P p);
- [DllImport(dll)] public static extern int libvlc_media_player_get_state(P p);
- [DllImport(dll)] public static extern long libvlc_media_player_get_length(P p);
- [DllImport(dll)] public static extern long libvlc_media_player_get_time(P p);
- [DllImport(dll)] public static extern void libvlc_media_player_set_time(P p,long t);
- [DllImport(dll)] public static extern int libvlc_audio_set_volume(P p,int vol);
- [DllImport(dll)] static extern P libvlc_audio_get_track_description(P p);
- [DllImport(dll)] static extern void libvlc_track_description_list_release(P list);
- [DllImport(dll)] static extern int libvlc_audio_set_track(P p,int id);
- // Switches to a sound track of the file, counted from 0. False while the tracks are not known yet.
- public static bool ChooseSound(P player,int number){
-  P list=libvlc_audio_get_track_description(player);
-  bool found=false;
-  for(P item=list;item!=P.Zero&&!found;item=Marshal.ReadIntPtr(item,16)){
-   int id=Marshal.ReadInt32(item);
-   if(id<0||number-->0)continue;  // the entry below zero turns the sound off
-   found=libvlc_audio_set_track(player,id)==0;
-  }
-  if(list!=P.Zero)libvlc_track_description_list_release(list);
-  return found;
- }
- [DllImport(dll)] public static extern void libvlc_media_player_release(P p);
- [DllImport(dll)] public static extern void libvlc_release(P v);
-}
 // The look of the overlay's menu. Its colour and its size are chosen there and hold here too.
 static class Skin {
  public const int Dark=0x0C0C0C,Light=0x3C3C3C,Rim=0x323232,Group=0x171717,Text=0xCDCDCD,Dim=0x989898,Red=0xD8403A;
@@ -134,10 +91,14 @@ sealed class Letters {
   if(!fonts.TryGetValue(key,out font))fonts[key]=font=Gdi.CreateFont(-size,0,0,0,bold?700:400,0,0,0,1,0,0,5,0,"Verdana");
   Gdi.SelectObject(dc,font);
  }
+ static readonly Dictionary<string,Size> sizes=new Dictionary<string,Size>();
  public static Size Measure(string text,int size,bool bold){
+  string key=(bold?"b":"r")+size+" "+text;Size room;
+  if(sizes.TryGetValue(key,out room))return room;
+  if(sizes.Count>1000)sizes.Clear();
   Choose(size,bold);
-  Size room;Gdi.GetTextExtentPoint32(dc,text,text.Length,out room);
-  return room;
+  Gdi.GetTextExtentPoint32(dc,text,text.Length,out room);
+  return sizes[key]=room;
  }
  public static Letters Of(string text,int size,bool bold){
   string key=(bold?"b":"r")+size+" "+text;Letters made;
@@ -156,6 +117,19 @@ sealed class Letters {
   }
   return known[key]=made;
  }
+ // The same letters smaller or larger around their middle, while something is pressed.
+ public Letters Zoomed(float by){
+  var made=new Letters{Width=Width,Height=Height,Cover=new byte[Cover.Length]};
+  for(int y=0,i=0;y<Height;y++)for(int x=0;x<Width;x++,i++){
+   float fromX=(x+.5f-Width/2f)/by+Width/2f-.5f,fromY=(y+.5f-Height/2f)/by+Height/2f-.5f;
+   int left=(int)Math.Floor(fromX),top=(int)Math.Floor(fromY);
+   if(left<-1||top<-1||left>=Width||top>=Height)continue;
+   float u=fromX-left,v=fromY-top;
+   made.Cover[i]=(byte)((At(left,top)*(1-u)+At(left+1,top)*u)*(1-v)+(At(left,top+1)*(1-u)+At(left+1,top+1)*u)*v+.5f);
+  }
+  return made;
+ }
+ int At(int x,int y){return x<0||y<0||x>=Width||y>=Height?0:Cover[y*Width+x];}
  // The symbols of Windows are smooth and need no whole pixels.
  public static Letters Symbol(char symbol,float size){
   string key="s"+size+symbol;Letters made;
@@ -187,7 +161,13 @@ sealed class Canvas {
  }
  public static int Thin(float scale){return Math.Max(1,(int)Math.Round(scale*.8f));}
  public void Clear(){Array.Clear(Pixels,0,Pixels.Length);}
- int At(float v){return (int)Math.Floor(v*Scale+.5f);}
+ public void Show(Graphics g){
+  var header=new BitmapHeader(Width,Height);
+  P dc=g.GetHdc();
+  Gdi.SetDIBitsToDevice(dc,0,0,Width,Height,0,0,0,Height,Pixels,ref header,0);
+  g.ReleaseHdc(dc);
+ }
+ public int At(float v){return (int)Math.Floor(v*Scale+.5f);}  // in whole pixels
  public float Snap(float v){return At(v)/Scale;}
  public RectangleF Snap(RectangleF r){return new RectangleF(Snap(r.X),Snap(r.Y),Snap(r.Width),Snap(r.Height));}
  Rectangle Whole(RectangleF r){return new Rectangle(At(r.X),At(r.Y),At(r.Width),At(r.Height));}
@@ -206,11 +186,21 @@ sealed class Canvas {
  public void Fill(RectangleF r,int rgb,float a=1){Gradient(r,rgb,rgb,a);}
  public void Gradient(RectangleF r,int upper,int lower,float a=1){
   var whole=Whole(r);var part=Rectangle.Intersect(whole,clip);
+  if(part.Width<=0)return;
   for(int y=part.Top;y<part.Bottom;y++){
-   int ink=Ink(upper==lower?upper:Skin.Mix(upper,lower,(y-whole.Top+.5f)/whole.Height),(int)(a*255+.5f));
    int i=y*Width+part.Left,end=i+part.Width;
+   if(a>=1&&upper==lower&&y>part.Top){Array.Copy(Pixels,i-Width,Pixels,i,part.Width);continue;}
+   int ink=Ink(upper==lower?upper:Skin.Mix(upper,lower,(y-whole.Top+.5f)/whole.Height),(int)(a*255+.5f));
    if(a>=1)for(;i<end;i++)Pixels[i]=ink;
    else for(;i<end;i++)Pixels[i]=Over(Pixels[i],ink);
+  }
+ }
+ // A light that is strongest in the middle and fades to the left and to the right.
+ public void Light(RectangleF r,float a){
+  var whole=Whole(r);var part=Rectangle.Intersect(whole,clip);
+  for(int x=part.Left;x<part.Right;x++){
+   int ink=Ink(0xFFFFFF,(int)(255*a*(1-Math.Abs(2*(x-whole.Left+.5f)/whole.Width-1))+.5f));
+   for(int y=part.Top;y<part.Bottom;y++)Pixels[y*Width+x]=Over(Pixels[y*Width+x],ink);
   }
  }
  // A frame on the inner side.
@@ -232,10 +222,13 @@ sealed class Canvas {
  static readonly int[] pattern={8,10,2,10};
  public void Dots(RectangleF r){
   var whole=Whole(r);var part=Rectangle.Intersect(whole,clip);
+  if(part.Width<=0)return;
   int d=Thin(Scale),light=Ink(0x141414,255),dark=Ink(0x0C0C0C,255);
   for(int y=part.Top;y<part.Bottom;y++){
+   int i=y*Width+part.Left;
+   if(y>=part.Top+4*d){Array.Copy(Pixels,i-4*d*Width,Pixels,i,part.Width);continue;}  // it repeats itself
    int line=pattern[(y-whole.Top)/d&3];
-   for(int x=part.Left;x<part.Right;x++)Pixels[y*Width+x]=(line&8>>((x-whole.Left)/d&3))!=0?dark:light;
+   for(int x=part.Left;x<part.Right;x++)Pixels[i++]=(line&8>>((x-whole.Left)/d&3))!=0?dark:light;
   }
  }
  void Stamp(Letters mask,int left,int top,int rgb,float a){
@@ -281,15 +274,23 @@ sealed class Canvas {
   return lines;
  }
  public const char Pause='\uF8AE';
- public void Sign(char symbol,float x,float y,float size,int rgb,float a=1){
+ public void Sign(char symbol,float x,float y,float size,int rgb,float a=1,float zoom=1){
   if(symbol==Pause){
    // Two equal strokes. Those of the font lie between the pixels.
+   size*=zoom;
    float w=Snap(size*.15f),gap=Snap(size*.22f),h=Snap(size*.74f),left=Snap(x-w-gap/2),top=Snap(y-h/2);
    Fill(new RectangleF(left,top,w,h),rgb,a);Fill(new RectangleF(left+w+gap,top,w,h),rgb,a);
    return;
   }
   var mask=Letters.Symbol(symbol,size*Scale);
-  Stamp(mask,(int)Math.Round(x*Scale-mask.Width/2f),(int)Math.Round(y*Scale-mask.Height/2f),rgb,a);
+  int atX=(int)Math.Round(x*Scale-mask.Width/2f),atY=(int)Math.Round(y*Scale-mask.Height/2f);
+  Stamp(zoom==1?mask:mask.Zoomed(zoom),atX,atY,rgb,a);
+ }
+ // A triangle that points down when `way` is 1 and up when it is -1. It can turn over in between.
+ public void Arrow(float x,float y,float way,int rgb,float a=1){
+  float dot=1/Scale;int rows=(int)Math.Round(3*Scale);
+  x=Snap(x);y=Snap(y);
+  for(int i=0;i<rows;i++)Fill(new RectangleF(x+i*dot,y+(rows-1)*dot/2+(i-(rows-1)/2f)*dot*way,(2*(rows-i)-1)*dot,dot),rgb,a);
  }
  public void Picture(Bitmap picture,float x,float y){
   int left=At(x),top=At(y);
@@ -319,7 +320,7 @@ sealed class Canvas {
   }
  }
 }
-struct Touch {public bool Hover,Held,Began,Ended,Clicked;public float Glow;}
+struct Touch {public bool Hover,Held,Began,Ended,Clicked;public float Glow,Press;}
 // Controls in the manner of the menu. Every picture is drawn from scratch, and a control reacts while it is being drawn.
 sealed class Board {
  static readonly Stopwatch clock=Stopwatch.StartNew();
@@ -328,14 +329,31 @@ sealed class Board {
  public bool Above;                                // hints appear above the pointer instead of below it
  public float Top;                                 // the highest thing in the picture, only kept if there is room above
  public readonly Dictionary<string,RectangleF> Places=new Dictionary<string,RectangleF>();  // where the controls are
+ struct Spring {public float At,Speed;}
  readonly Dictionary<string,float> values=new Dictionary<string,float>();
+ readonly Dictionary<string,Spring> springs=new Dictionary<string,Spring>();
  readonly List<Action> after=new List<Action>();
- float x=-9999,y=-9999,step;                       // the pointer, and the seconds since the last picture
+ float x=-9999,y=-9999,step,wheel;                 // the pointer, the seconds since the last picture, and how far the wheel was turned
  bool down,pressed,released,again;
  string active;
  long time,due;
+ double moment;
  public float X{get{return x;}}
- public void Move(float toX,float toY){x=toX;y=toY;due=0;}
+ public float Y{get{return y;}}
+ bool turned;long turnedAt;
+ public void Turn(float steps){
+  long now=clock.ElapsedMilliseconds;
+  if(now-turnedAt>700)wheel=0;
+  wheel+=steps;turned=true;turnedAt=now;due=0;
+ }
+ // So many steps the wheel was turned while the pointer was in this area, `fine` of them for each notch. Whoever asks first
+ // gets them. Some wheels turn by less than a notch at a time, and that adds up.
+ public int Rolled(RectangleF r,int fine=1){
+  if(!turned||open!=null||!r.Contains(x,y))return 0;
+  turned=false;
+  int by=(int)(wheel*fine);wheel-=by/(float)fine;return by;
+ }
+ public void Move(float toX,float toY){if(toX==x&&toY==y)return;x=toX;y=toY;due=0;}
  public void Leave(){if(!down)Move(-9999,-9999);}
  public void Press(bool on){
   if(on==down)return;
@@ -344,20 +362,23 @@ sealed class Board {
  }
  public bool Due{get{return clock.ElapsedMilliseconds>=due;}}   // time for the next picture
  public bool Resting{get{return due==long.MaxValue;}}
- public void Wake(long ms){due=Math.Min(due,time+Math.Max(0,ms));}
+ public bool Moving{get{return due==0;}}                        // it wants to be drawn with every picture of the monitor
+ public void Reset(string id){values.Remove(id);}
+ public void Wake(long ms){due=ms<=0?0:Math.Min(due,time+ms);}
  public void Later(Action task){after.Add(task);}               // what a click does waits until the picture is finished
  public Action[] Tasks(){var all=after.ToArray();after.Clear();return all;}
  public void Draw(Canvas canvas,Action<Board> paint){
   for(int i=0;i<3;i++){
-   long now=clock.ElapsedMilliseconds;
-   step=now-time>60?.016f:(now-time)/1000f;        // after a rest a movement begins now
-   time=now;due=long.MaxValue;again=false;
+   double now=clock.Elapsed.TotalSeconds;
+   step=(float)(now-moment>.06?.016:now-moment);   // after a rest a movement begins now
+   moment=now;time=(long)(now*1000);due=long.MaxValue;again=false;
    C=canvas;C.Clear();Top=C.H;Pointer=Cursors.Default;
    Places.Clear();hint=null;
    paint(this);
    List();Explain();
    if(released)active=null;
-   pressed=released=false;
+   if(typedIn!=null&&!Places.ContainsKey(typedIn))typedIn=null;  // the field is not there any more
+   pressed=released=false;if(turned)wheel=0;turned=false;  // nobody wanted it
    if(!again)break;                                // a click has changed something that was drawn before
   }
  }
@@ -368,8 +389,53 @@ sealed class Board {
   if(v!=(on?1:0))due=0;
   return v;
  }
+ // Goes towards a value, a part of the way with every picture.
+ public float Ease(string id,float to,float speed){
+  float v;
+  if(!values.TryGetValue(id,out v))return values[id]=to;
+  v+=(to-v)*(1-(float)Math.Exp(-speed*step));
+  if(Math.Abs(v-to)<.004f)v=to;else due=0;
+  return values[id]=v;
+ }
+ // Follows a value that jumps quickly but smoothly, and at once what the hand moves.
+ public float Glide(string id,float to,bool byHand){
+  float last,behind;bool known=values.TryGetValue(id,out last);
+  values.TryGetValue(id+" behind",out behind);
+  if(known&&!byHand)behind+=last-to;
+  behind*=(float)Math.Exp(-24*step);
+  if(Math.Abs(behind)<.002f)behind=0;else due=0;
+  values[id]=to;values[id+" behind"]=behind;
+  return to+behind;
+ }
+ // Runs from 0 to 1 once after its start. 1 also means that nothing is going on.
+ public float Effect(string id,bool start,float seconds){
+  float v;
+  if(start)v=0;
+  else if(!values.TryGetValue(id,out v)||v>=1)return 1;
+  else v=Math.Min(1,v+step/seconds);
+  if(v<1)due=0;
+  return values[id]=v;
+ }
+ // A spring that is pushed down quickly and swings back. Even the shortest click can be seen.
+ float Push(string id,bool on,bool clicked){
+  Spring s;
+  if(!springs.TryGetValue(id,out s)&&!on&&!clicked)return 0;
+  if(clicked&&s.At<.8f)s=new Spring{At=.8f};
+  float goal=on?1:0,pace=on?60:34,damping=on?.9f:.5f;
+  double a=damping*pace,b=pace*Math.Sqrt(1-damping*damping),off=s.At-goal,k=(s.Speed+a*off)/b,fall=Math.Exp(-a*step),cosine=Math.Cos(b*step),sine=Math.Sin(b*step);
+  s.At=(float)(goal+fall*(off*cosine+k*sine));s.Speed=(float)(fall*((b*k-a*off)*cosine-(a*k+b*off)*sine));
+  if(Math.Abs(s.At-goal)<.012f&&Math.Abs(s.Speed)<.6f){
+   if(!on){springs.Remove(id);return 0;}
+   s=new Spring{At=1};
+  }else due=0;
+  springs[id]=s;
+  return s.At;
+ }
+ // While something new is drawn over something old, the old one does not react.
+ public bool Passive;
  public Touch On(string id,RectangleF r,bool enabled=true){
   var t=new Touch();
+  if(Passive)return t;
   Places[id]=r;
   bool within=enabled&&(open==null||inList)&&r.Contains(x,y);
   t.Hover=within&&(active==null||active==id);
@@ -380,6 +446,7 @@ sealed class Board {
   t.Clicked=t.Ended&&within;
   if(t.Clicked)again=true;
   t.Glow=Fade(id,t.Hover||t.Held);
+  t.Press=Push(id,t.Held&&within,t.Clicked);
   return t;
  }
  public static RectangleF Inset(RectangleF r,float dx,float dy){return new RectangleF(r.X+dx,r.Y+dy,r.Width-2*dx,r.Height-2*dy);}
@@ -387,46 +454,49 @@ sealed class Board {
  // A symbol that can be clicked.
  public bool Sign(string id,RectangleF r,char symbol,float size,string hint=null,bool enabled=true,bool lit=false){
   var t=On(id,r,enabled);
-  C.Sign(symbol,r.X+r.Width/2,r.Y+r.Height/2,size,lit?Skin.Accent:Skin.Mix(Skin.Gray(0xA0),Skin.Gray(0xFF),t.Glow),enabled?1:.35f);
+  int color=Skin.Mix(Skin.Mix(Skin.Gray(0xA0),Skin.Gray(0xFF),t.Glow),Skin.Accent,Ease(id+" lit",lit?1:0,24));
+  float a=.35f+.65f*Ease(id+" live",enabled?1:0,24);
+  // The strokes of a small one are thinner than a pixel and would be faint.
+  for(int i=0;i<(size<10?2:1);i++)C.Sign(symbol,r.X+r.Width/2,r.Y+r.Height/2,size,color,a,1-.22f*t.Press);
   if(hint!=null)Hint(r,hint);
   return t.Clicked;
  }
- public bool Button(string id,RectangleF r,string label,string note=null,bool enabled=true){
-  var t=On(id,r,enabled);r=C.Snap(r);
-  float d=C.Line;int light=t.Held?-6:(int)(8*t.Glow);
-  C.Fill(r,Skin.Dark);C.Fill(Inset(r,d),Skin.Rim);
-  C.Gradient(Inset(r,2*d),Skin.Gray(0x23+light),Skin.Gray(0x1E+light));
-  int color=enabled?Skin.Shade(Skin.Text,20*t.Glow):Skin.Gray(0x5A);
-  if(note==null)C.Write(label,r,12,color,true,Side.Middle,true);
-  else{
-   C.Write(note,new RectangleF(r.X,r.Y,r.Width-9,r.Height),10,Skin.Gray(enabled?0x80:0x4A),false,Side.Right);
-   C.Write(label,new RectangleF(r.X+11,r.Y,r.Width-11,r.Height),12,color,true,Side.Left,true);
-  }
+ public bool Button(string id,RectangleF r,string label){
+  var t=On(id,r);r=C.Snap(r);
+  float d=C.Line,push=Math.Max(0,Math.Min(1,t.Press));int light=(int)(8*t.Glow-18*push);
+  C.Fill(r,Skin.Dark);C.Fill(Inset(r,d),Skin.Mix(Skin.Rim,Skin.Accent,.8f*push));
+  C.Gradient(Inset(r,2*d),Skin.Gray(0x23+light),Skin.Gray(0x1E+light+12*push));
+  r.Y+=d*(float)Math.Round(push);                  // the words go down with it
+  C.Write(label,r,12,Skin.Shade(Skin.Text,20*t.Glow),true,Side.Middle,true);
   return t.Clicked;
  }
- // A little square and what it stands for, y is the middle. Returns the value after the click.
- public bool Tick(string id,float left,float middle,string label,bool value,bool enabled=true){
-  float width=C.Measure(label,12);
-  var t=On(id,new RectangleF(left-5,middle-10,30+width,20),enabled);
-  if(t.Clicked)value=!value;
-  float on=Fade(id+" on",value),live=enabled?1:.4f,d=C.Line;int light=(int)(14*t.Glow);
-  var box=C.Snap(new RectangleF(left,middle-4,8,8));
-  C.Fill(box,Skin.Dark);
-  C.Gradient(Inset(box,d),Skin.Mix(Skin.Gray(0x4E+light),Skin.Shade(Skin.Accent,light-3),on),Skin.Mix(Skin.Gray(0x34+light),Skin.Shade(Skin.Accent,light-37),on),live);
-  C.Write(label,new RectangleF(left+20,middle-10,width+4,19),12,Skin.Shade(Skin.Text,22*t.Glow),false,Side.Left,false,false,live);
-  return value;
- }
- public void Meter(RectangleF r,float part,string text=null,float glow=0){
+ // alive: up to this part a light runs along it again and again, so that it is seen to work even if it hardly moves.
+ public void Meter(RectangleF r,float part,string text=null,float light=0,float alive=0){
   r=C.Snap(r);var inside=Inset(r,C.Line);
-  C.Fill(r,Skin.Dark);C.Gradient(inside,Skin.Gray(0x34),Skin.Gray(0x44));
+  C.Fill(r,Skin.Dark);Unlit(inside);
   float full=C.Snap(inside.Width*Math.Max(0,Math.Min(1,part)));
-  Bar(new RectangleF(inside.X,inside.Y,full,inside.Height),glow);
+  Bar(new RectangleF(inside.X,inside.Y,full,inside.Height),light);
+  if(alive>0){
+   const float broad=70;
+   float run,end=inside.Width*alive;values.TryGetValue("alive",out run);
+   run+=step*280;if(run>end+broad+80)run=0;
+   values["alive"]=run;due=0;
+   C.Clip(new RectangleF(inside.X,inside.Y,end,inside.Height),()=>C.Light(new RectangleF(inside.X+run-broad,inside.Y,broad,inside.Height),.42f));
+  }
   if(text==null)return;
   float half=C.Measure(text,11,true)/2+1,at=Math.Max(r.X+half,Math.Min(r.Right-half,inside.X+full));
   C.Write(text,new RectangleF(at-half,r.Y+r.Height/2-6,2*half+4,17),11,Skin.Gray(0xE6),true,Side.Left,false,true);
  }
- // The lit part of a meter.
- public void Bar(RectangleF r,float glow=0){C.Gradient(r,Skin.Shade(Skin.Accent,10*glow-6),Skin.Shade(Skin.Accent,10*glow-54));}
+ // The lit part of a meter, and the other one.
+ public void Bar(RectangleF r,float light=0,float a=1){C.Gradient(r,Skin.Shade(Skin.Accent,light-6),Skin.Shade(Skin.Accent,light-54),a);}
+ public void Unlit(RectangleF r,float a=1){C.Gradient(r,Skin.Gray(0x34),Skin.Gray(0x44),a);}
+ // A meter that the mouse can move. Returns the part that is lit.
+ public float Slider(string id,RectangleF r,float part){
+  var t=On(id,Inset(r,-4,-8));
+  if(t.Held||t.Ended)part=Math.Max(0,Math.Min(1,(x-r.X)/r.Width));
+  Meter(r,Glide(id+" at",part,t.Held&&!t.Began),null,10*t.Glow+16*t.Press);
+  return part;
+ }
  // The frame of the menu with its coloured line. Returns the room inside.
  public RectangleF Window(RectangleF r){
   float d=C.Line;r=C.Snap(r);
@@ -450,53 +520,132 @@ sealed class Board {
   }
   C.Write(title,new RectangleF(from+4,r.Y-9,r.Width-14,19),12,Skin.Gray(0xCB),true,Side.Left,true);
  }
+ // The inside of a box that takes something: lit while it is in use, darker while it is pressed. Returns the colour of the words.
+ int Field(RectangleF r,Touch t,float lit,bool enabled){
+  float push=Math.Max(0,Math.Min(1,t.Press)),most=Math.Max(t.Glow,lit);int light=(int)(8*most-10*push);
+  C.Fill(r,Skin.Mix(Skin.Dark,Skin.Accent,.6f*Math.Max(push,lit)));C.Gradient(Inset(r,C.Line),Skin.Gray(0x1F+light),Skin.Gray(0x24+light));
+  return Skin.Mix(Skin.Gray(0x50),Skin.Gray(0x98+16*most),Ease("live "+r.X+r.Y,enabled?1:0,24));
+ }
  // A box that tells what is chosen. A click opens a list.
- sealed class Choice {public string Id;public RectangleF At;public string[] Names;public int Chosen;}
- Choice open;
+ sealed class Choice {public string Id;public RectangleF At;public string[] Names;public int Chosen;public bool Seen;}
+ Choice open,last;                                 // the one that is open, and the one that is still to be seen
+ float rolled;
  bool inList;
  string answered;
  int answer;
  public bool Listing{get{return open!=null;}}
  public void CloseList(){open=null;due=0;}
  public int Drop(string id,RectangleF r,string[] names,int chosen,bool enabled=true){
-  if(answered==id){chosen=answer;answered=null;}
+  if(answered==id&&!Passive){chosen=answer;answered=null;}
   var t=On(id,r,enabled);
   if(t.Clicked){open=new Choice{Id=id};pressed=false;}
-  bool mine=open!=null&&open.Id==id;
+  bool mine=open!=null&&open.Id==id&&!Passive;
   r=C.Snap(r);
-  float d=C.Line;int light=mine?10:(int)(8*t.Glow),color=Skin.Gray(enabled?0x98+2*light:0x50);
-  C.Fill(r,Skin.Dark);C.Gradient(Inset(r,d),Skin.Gray(0x1F+light),Skin.Gray(0x24+light));
+  float turned=Ease(id+" open",mine?1:0,22);
+  int color=Field(r,t,turned,enabled);
   C.Write(names[chosen],new RectangleF(r.X+8,r.Y,r.Width-25,r.Height-1),12,color);
-  float dot=1/C.Scale,left=C.Snap(r.Right-13),top=C.Snap(r.Y+r.Height/2-1);
-  int rows=(int)Math.Round(3*C.Scale);
-  for(int i=0;i<rows;i++)C.Fill(new RectangleF(left+i*dot,top+i*dot,(2*(rows-i)-1)*dot,dot),color);
-  if(mine){open.At=r;open.Names=names;open.Chosen=chosen;}
+  C.Arrow(r.Right-13,r.Y+r.Height/2-1,1-2*turned,color);
+  if(mine){open.At=r;open.Names=names;open.Chosen=chosen;open.Seen=true;}
   return chosen;
  }
- // The open list lies above everything else.
+ // The open list lies above everything else. It rolls out of its box, and back when something was chosen.
  void List(){
-  if(open==null)return;
-  if(open.Names==null){open=null;return;}          // its box is not there any more
+  if(open!=null&&!open.Seen)open=null;             // its box is not there any more
+  if(open==null&&last==null)return;
+  if(open!=null&&last!=open)rolled=0;
+  rolled=Math.Max(0,Math.Min(1,rolled+(open!=null?step/.15f:-step/.11f)));
+  if(open==null&&rolled<=0){last=null;return;}
+  if(rolled!=(open!=null?1:0))due=0;
+  if(open!=null)last=open;
   const float height=20;
-  float d=C.Line,width=open.At.Width;
-  foreach(string name in open.Names)width=Math.Max(width,C.Measure(name,12,true)+18);
-  var r=new RectangleF(open.At.Right-width,open.At.Bottom-d,width,height*open.Names.Length+2*d);
-  if(r.Bottom>C.H-6)r.Y=open.At.Y-r.Height+d;
+  float d=C.Line,width=last.At.Width,part=1-(1-rolled)*(1-rolled)*(1-rolled);
+  foreach(string name in last.Names)width=Math.Max(width,C.Measure(name,12,true)+18);
+  var r=new RectangleF(last.At.Right-width,last.At.Bottom-d,width,height*last.Names.Length+2*d);
+  bool upwards=r.Bottom>C.H-6;
+  if(upwards)r.Y=last.At.Y-r.Height+d;
   r=C.Snap(r);Top=Math.Min(Top,r.Y);
-  C.Fill(r,Skin.Dark);C.Fill(Inset(r,d),Skin.Gray(0x23));
-  inList=true;
-  for(int i=0;i<open.Names.Length;i++){
-   float from=C.Snap(r.Y+d+i*height);
-   var line=new RectangleF(r.X+d,from,r.Width-2*d,C.Snap(r.Y+d+(i+1)*height)-from);
-   var t=On("list"+i,line);
-   bool chosen=i==open.Chosen;
-   if(t.Hover||chosen)C.Fill(line,Skin.Gray(0x1A));
-   C.Write(open.Names[i],new RectangleF(line.X+7,line.Y,line.Width-10,line.Height-1),12,chosen?Skin.Accent:Skin.Gray(t.Hover?0xE2:0xCD),chosen||t.Hover);
-   if(t.Clicked){answered=open.Id;answer=i;}
+  float seen=C.Snap(r.Height*part),away=(r.Height-seen)*(upwards?.35f:-.35f);
+  var box=new RectangleF(r.X,upwards?r.Bottom-seen:r.Y,r.Width,seen);
+  bool live=open!=null;
+  C.Veil(box,Math.Min(1,rolled*2.5f),()=>{
+   C.Fill(box,Skin.Mix(Skin.Dark,Skin.Accent,.6f*part));C.Fill(Inset(box,d),Skin.Gray(0x23));
+   if(box.Height<=2*d)return;
+   C.Clip(Inset(box,d),()=>{
+    inList=live;
+    for(int i=0;i<last.Names.Length;i++){
+     float from=C.Snap(r.Y+d+i*height);
+     var line=new RectangleF(r.X+d,from+away,r.Width-2*d,C.Snap(r.Y+d+(i+1)*height)-from);
+     var t=On("list"+i,line,live);
+     bool chosen=i==last.Chosen;
+     if(chosen)C.Fill(line,Skin.Gray(0x1A));else if(t.Glow>0)C.Fill(line,Skin.Gray(0x1A),t.Glow);
+     float flash=Effect("list flash"+i,t.Clicked,.25f);
+     if(flash<1)C.Fill(line,Skin.Accent,.35f*(1-flash));else if(t.Press>0)C.Fill(line,Skin.Accent,.25f*Math.Min(1,t.Press));
+     C.Write(last.Names[i],new RectangleF(line.X+7,line.Y,line.Width-10,line.Height-1),12,chosen?Skin.Accent:Skin.Gray(t.Hover?0xE2:0xCD),chosen||t.Hover);
+     if(t.Clicked){answered=last.Id;answer=last.Chosen=i;}
+    }
+    inList=false;
+   });
+  });
+  if(!live)return;
+  if(answered!=null||pressed&&!r.Contains(x,y)){open=null;again=true;due=0;}
+  else open.Seen=false;
+ }
+ // A box for a number. Click it and type: Enter or a click elsewhere takes the number, Esc leaves it as it was.
+ string typedIn,typed;
+ bool whole,taken;                                 // whole: the next digit replaces everything
+ int steps;
+ long repeat;
+ public bool Typing{get{return typedIn!=null;}}
+ public bool Type(Keys k){
+  if(typedIn==null)return false;
+  if(k>=Keys.NumPad0&&k<=Keys.NumPad9)k=k-Keys.NumPad0+Keys.D0;
+  if(k>=Keys.D0&&k<=Keys.D9){
+   if(whole)typed="";
+   whole=false;if(typed.Length<4)typed+=(char)k;
+  }else if(k==Keys.Back||k==Keys.Delete){
+   typed=whole||typed.Length==0?"":typed.Substring(0,typed.Length-1);whole=false;
+  }else if(k==Keys.Up||k==Keys.Down)steps+=k==Keys.Up?1:-1;
+  else if(k==Keys.Enter||k==Keys.Tab)taken=true;
+  else if(k==Keys.Escape)typedIn=null;
+  else return k<Keys.F1&&k!=Keys.Space;            // no letter shall do what it does elsewhere
+  due=0;
+  return true;
+ }
+ public int Number(string id,RectangleF r,int value,int low,int high,bool enabled=true){
+  var up=new RectangleF(r.Right-18,r.Y,18,r.Height/2);var down=new RectangleF(up.X,up.Bottom,18,r.Height/2);
+  Touch more=On(id+" more",up,enabled),less=On(id+" less",down,enabled),t=On(id,r,enabled&&!more.Hover&&!less.Hover);
+  Action begin=()=>{typedIn=id;typed=value.ToString(CultureInfo.InvariantCulture);whole=true;steps=0;taken=false;};
+  if(t.Clicked){if(typedIn==id)whole=!whole;else begin();}
+  int by=0;
+  // An arrow that is held down goes on by itself.
+  for(int side=1;side>-2;side-=2){
+   var s=side>0?more:less;
+   if(s.Began||s.Held&&time>=repeat){by=side;repeat=time+(s.Began?400:40);}
+   if(s.Held)Wake(repeat-time);
   }
-  inList=false;
-  if(answered!=null||pressed&&!r.Contains(x,y)){open=null;again=true;}
-  else open.Names=null;
+  if(enabled)by+=Rolled(r);
+  bool mine=typedIn==id;
+  if(mine){
+   int now;if(!int.TryParse(typed,NumberStyles.None,CultureInfo.InvariantCulture,out now))now=value;
+   if(steps+by!=0){now=Math.Max(low,Math.Min(high,now+steps+by));typed=now.ToString(CultureInfo.InvariantCulture);whole=true;steps=0;}
+   if(taken||pressed&&!r.Contains(x,y)){value=Math.Max(low,Math.Min(high,now));typedIn=null;mine=false;taken=false;again=true;}
+  }else if(by!=0)value=Math.Max(low,Math.Min(high,value+by));
+  r=C.Snap(r);
+  float lit=Ease(id+" lit",mine?1:0,22),d=C.Line;
+  int color=Field(r,t,enabled?lit:0,enabled);
+  string text=mine?typed:value.ToString(CultureInfo.InvariantCulture);
+  float width=C.Measure(text,12),left=r.X+8;
+  if(mine&&whole&&width>0)C.Fill(new RectangleF(left-2,r.Y+4,width+4,r.Height-8),Skin.Accent,.38f);
+  C.Write(text,new RectangleF(left,r.Y,r.Width-26,r.Height-1),12,mine?Skin.Gray(0xE6):color);
+  if(mine&&!whole){
+   if(time%1060<530)C.Fill(new RectangleF(left+width+d,r.Y+4,d,r.Height-8),Skin.Gray(0xE6));
+   Wake(530-time%530);
+  }
+  for(int side=0;side<2;side++){
+   var s=side==0?more:less;float way=side==0?-1:1,middle=(side==0?up:down).Y+r.Height/4;
+   C.Arrow(r.Right-13,middle-1.5f+way*(Math.Max(0,Math.Min(1,s.Press))-.5f),way,enabled?Skin.Mix(Skin.Gray(0x78),Skin.Gray(0xE6),s.Glow):Skin.Gray(0x50));
+  }
+  return value;
  }
  // Words that appear when the pointer rests on something for a moment, or at once and moving with it.
  string hint,hintKey;
@@ -588,12 +737,13 @@ sealed class Layer:NativeWindow {
    case 0x20:Cursor.Current=Board.Pointer;m.Result=(P)1;return;      // WM_SETCURSOR
    case 0x21:m.Result=(P)3;return;                                  // WM_MOUSEACTIVATE
    case 0x10:return;                                                // WM_CLOSE: only the player decides
+   case 0x20A:Board.Turn((short)((long)m.WParam>>16)/120f);return;  // WM_MOUSEWHEEL
    case 0x200:case 0x201:case 0x202:                                // the mouse moves, the left button goes down and up
     int at=unchecked((int)(long)m.LParam);
     Board.Move((short)at/Canvas.Scale,((short)(at>>16)+offset)/Canvas.Scale);
     if(m.Msg==0x200){
      var track=new Track{size=Marshal.SizeOf(typeof(Track)),flags=2,window=Handle};
-     TrackMouseEvent(ref track);
+     if(!Quiet)TrackMouseEvent(ref track);
      return;
     }
     Board.Press(m.Msg==0x201);
@@ -607,8 +757,11 @@ sealed class Layer:NativeWindow {
   base.WndProc(ref m);
  }
 }
-class Frame:Form {
+partial class Frame:Form {
  [STAThread] static void Main(string[] args){
+  // Every start compiles the program anew. With a list of what the last one needed, a second thread goes ahead with that.
+  System.Runtime.ProfileOptimization.SetProfileRoot(AppDomain.CurrentDomain.BaseDirectory);
+  System.Runtime.ProfileOptimization.StartProfile("Frame.start");
   SetProcessDPIAware();Application.EnableVisualStyles();
   Application.Run(new Frame(args));
  }
@@ -623,7 +776,8 @@ class Frame:Form {
  [DllImport(dll)] static extern P SendMessage(P window,int message,P w,P l);
  [DllImport(dll,CharSet=CharSet.Unicode)] static extern P LoadImage(P module,P name,int type,int width,int height,int flags);
  [DllImport("shell32.dll")] static extern P SHAppBarMessage(int message,ref Taskbar bar);
- readonly Panel stage=new Panel(),video=new Panel();
+ [DllImport("dwmapi.dll")] static extern int DwmFlush();
+ readonly Panel stage=new Panel();
  readonly PictureBox photo=new PictureBox();
  readonly Board board=new Board();                 // the window itself: the title and the start page
  readonly Layer bar;
@@ -638,32 +792,27 @@ class Frame:Form {
  Point lastMouse;
  bool reveal;
  string look;
- long duration,pos,start,end;                      // of the clip and the part to export, in milliseconds
- int drag;                                         // 1: the start is being moved, 2: the end, 3: the position
- float grip;
- long lastSample=-1,sampledAt,lastPoll=-100,nextPreview,pending=-1,holdUntil;
- int lastState=-1;
- P vlc,player;
+ readonly OwnView own=new OwnView();
+ readonly VlcView other=new VlcView();
+ Viewer view;                                      // the one of them that shows the open film
+ long place;                                       // of the mark in the film, in microseconds
+ bool sliding;                                     // it is being moved
  string file;
  string[] near=new string[0];                      // the files of its kind in its folder, in the order of Explorer
  int spot=-1;                                      // which of them it is
  bool arrows;
  string sideLook;
- bool picture,busy,wide,editing,cutting;           // cutting: the editor opens as soon as the clip is there
+ bool picture,busy,wide,editing;
  Rectangle normal;
  FormWindowState previous;
  int volume=85,restore=85;
- bool voice=true,hasVoice,voiceDue;
- static readonly string[] codecs={"H.264","HEVC","AV1"},qualities={"Original","1080p 60 FPS","10 MB (Discord)"};
- int preset,codec;
- bool fastTrim;
- Process job;
- bool cancel;
- int progress;
+ bool voice=true,hasVoice;
+ readonly System.Threading.AutoResetEvent moving=new System.Threading.AutoResetEvent(false);
+ volatile bool closing;
  string said,detail,saved;                         // the message above the bar, and the file it is about
  bool bad;
  long saidUntil;
- Frame(string[] args){
+ internal Frame(string[] args){
   Skin.Load();
   SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.Opaque|ControlStyles.ResizeRedraw,true);
   Text="Frame";BackColor=Color.Black;
@@ -672,13 +821,16 @@ class Frame:Form {
   float first=Skin.Scale(Screen.FromPoint(MousePosition).Bounds.Height);
   Size=new Size(Math.Min(area.Width,(int)(960*first)),Math.Min(area.Height,(int)(620*first)));
   StartPosition=FormStartPosition.CenterScreen;
+  Kept.Load();
+  volume=restore=Kept.Get("volume",85,0,100);megabits=Kept.Get("megabits",160,1,400);mode=(RateMode)Kept.Get("mode",0,0,3);
+  quality=(Quality)Kept.Get("quality",0,0,3);if(!offered.Contains(quality))quality=Quality.Original;
   bar=new Layer(this,DrawBar);
   sides=new[]{new Layer(this,b=>DrawSide(b,0)),new Layer(this,b=>DrawSide(b,1))};
-  stage.BackColor=video.BackColor=photo.BackColor=Color.Black;
-  stage.Visible=video.Visible=photo.Visible=false;
-  video.Dock=photo.Dock=DockStyle.Fill;photo.SizeMode=PictureBoxSizeMode.Zoom;
-  stage.Controls.AddRange(new Control[]{video,photo});Controls.Add(stage);
-  photo.DoubleClick+=(s,e)=>Wide();
+  stage.BackColor=photo.BackColor=Color.Black;
+  stage.Visible=photo.Visible=false;
+  photo.Dock=DockStyle.Fill;photo.SizeMode=PictureBoxSizeMode.Zoom;
+  stage.Controls.AddRange(new Control[]{own.Panel,other.Panel,photo});Controls.Add(stage);
+  photo.DoubleClick+=(s,e)=>Wide();own.Panel.DoubleClick+=(s,e)=>Wide();
   AllowDrop=true;
   DragEnter+=(s,e)=>{if(!busy&&e.Data.GetDataPresent(DataFormats.FileDrop)){e.Effect=DragDropEffects.Copy;Drop(true);}};
   DragLeave+=(s,e)=>Drop(false);
@@ -688,20 +840,17 @@ class Frame:Form {
   Activated+=(s,e)=>{Skin.Load();Arrange();Survey();};  // the colour may have been changed in the menu, and there may be new clips
   Load+=(s,e)=>{if(args.Length>0&&!args.Contains("--cut"))Wide();else Arrange();};
   Shown+=(s,e)=>Start(args);
-  FormClosing+=(s,e)=>{if(busy){e.Cancel=true;Say("An export is running","Cancel it or let it finish first.");}};
+  FormClosing+=(s,e)=>{if(busy){e.Cancel=true;Say("A film is being saved","Cancel it or let it finish first.");}};
   FormClosed+=(s,e)=>{
-   tick.Stop();
-   if(player!=P.Zero){VLC.libvlc_media_player_stop(player);VLC.libvlc_media_player_release(player);}
-   if(vlc!=P.Zero)VLC.libvlc_release(vlc);
+   tick.Stop();closing=true;moving.Set();Forget();
+   Kept.Set("volume",volume>0?volume:restore);Kept.Set("megabits",megabits);Kept.Set("mode",(int)mode);Kept.Set("quality",(int)quality);Kept.Save();
+   own.Dispose();other.Dispose();
   };
  }
  // The menu adds --cut behind the name of a clip: it then opens in a window, with the editor.
  void Start(string[] args){
-  vlc=VLC.Open();
-  if(vlc==P.Zero){MessageBox.Show(this,"The player cannot start. Please install Frame again.","Frame");Close();return;}
-  player=VLC.libvlc_media_player_new(vlc);VLC.libvlc_media_player_set_hwnd(player,video.Handle);
-  VLC.libvlc_media_player_set_video_title_display(player,-1,0);
   tick.Tick+=(s,e)=>Beat();tick.Start();
+  new System.Threading.Thread(Pulse){IsBackground=true,Name="pulse"}.Start();
   if(args.Length>0)LoadFile(args[0],args.Contains("--cut"));
  }
  static Icon Mark(int size){
@@ -724,16 +873,20 @@ class Frame:Form {
   board.Draw(canvas,DrawWindow);
   foreach(var task in board.Tasks())BeginInvoke(task);
   if(Cursor!=board.Pointer)Cursor=board.Pointer;
-  var header=new BitmapHeader(w,h);
-  P dc=e.Graphics.GetHdc();
-  Gdi.SetDIBitsToDevice(dc,0,0,w,h,0,0,0,h,canvas.Pixels,ref header,0);
-  e.Graphics.ReleaseHdc(dc);
+  canvas.Show(e.Graphics);
+  if(board.Moving)moving.Set();
  }
- void Point(MouseEventArgs e){board.Move(e.X/scale,e.Y/scale);tick.Interval=16;Invalidate();}
+ void Point(MouseEventArgs e){board.Move(e.X/scale,e.Y/scale);moving.Set();Invalidate();}
  protected override void OnMouseMove(MouseEventArgs e){Point(e);base.OnMouseMove(e);}
  protected override void OnMouseDown(MouseEventArgs e){if(e.Button==MouseButtons.Left){Point(e);board.Press(true);Update();}base.OnMouseDown(e);}
  protected override void OnMouseUp(MouseEventArgs e){if(e.Button==MouseButtons.Left){Point(e);board.Press(false);Update();}base.OnMouseUp(e);}
  protected override void OnMouseLeave(EventArgs e){board.Leave();Invalidate();base.OnMouseLeave(e);}
+ protected override void OnMouseWheel(MouseEventArgs e){
+  // One setting of Windows sends the wheel here wherever the pointer is.
+  if(bar.Contains(Cursor.Position))bar.Board.Turn(e.Delta/120f);
+  else if(file!=null&&!picture&&!busy)Loud(volume+(e.Delta>0?5:-5));
+  moving.Set();
+ }
  protected override void WndProc(ref Message m){
   switch(m.Msg){
    case 0x83:                                      // WM_NCCALCSIZE: the window draws its own frame
@@ -750,11 +903,17 @@ class Frame:Form {
    case 0x84:                                      // WM_NCHITTEST
     int at=unchecked((int)(long)m.LParam);
     m.Result=(P)Grasp(PointToClient(new Point((short)at,(short)(at>>16))));return;
-   case 0x85:m.Result=P.Zero;return;               // WM_NCPAINT
-   case 0x86:m.LParam=(P)(-1);break;               // WM_NCACTIVATE: without drawing anything
+   case 0x85:case 0xAE:case 0xAF:m.Result=P.Zero;return;  // WM_NCPAINT, and what the themes send to draw a title and a frame
+   case 0x86:m.Result=(P)1;return;                 // WM_NCACTIVATE: once the window has been full screen, Windows draws an old frame over it, even if it is told not to
+   case 0x47:                                      // WM_WINDOWPOSCHANGED
+    bool before=placing;placing=true;base.WndProc(ref m);placing=before;return;
   }
   base.WndProc(ref m);
  }
+ // When the window comes back from the taskbar or from full size, Windows has given it the right size already.
+ // Windows Forms would then add the frame of Windows, which this window does not have, and it would grow every time.
+ bool placing;
+ protected override void SetBoundsCore(int x,int y,int width,int height,BoundsSpecified what){if(!placing)base.SetBoundsCore(x,y,width,height,what);}
  // What the mouse takes hold of here, in the numbers of Windows: 1 content, 2 title, from 10 on the edges.
  int Grasp(Point p){
   if(wide)return 1;
@@ -791,7 +950,7 @@ class Frame:Form {
   idle.Restart();
   wide=!wide;
   if(wide){
-   editing=false;previous=WindowState;normal=previous==FormWindowState.Normal?Bounds:RestoreBounds;
+   previous=WindowState;normal=previous==FormWindowState.Normal?Bounds:RestoreBounds;
    var screen=Screen.FromControl(this);
    WindowState=FormWindowState.Normal;FormBorderStyle=FormBorderStyle.None;Bounds=screen.Bounds;
   }else{FormBorderStyle=FormBorderStyle.Sizable;Bounds=normal;WindowState=previous;}
@@ -814,7 +973,7 @@ class Frame:Form {
   var g=new RectangleF(r.X+(r.Width-264)/2,(top/scale+r.Bottom-138)/2,264,138);
   b.Group(g,"Open",dropping?Skin.Accent:Skin.Gray(0x28));
   c.Sign('\uED25',c.W/2,g.Y+40,34,Skin.Gray(dropping?0xCD:0x68));
-  if(b.Button("open",new RectangleF(g.X+34,g.Y+70,g.Width-68,25),"Open file","Ctrl+O"))b.Later(Browse);
+  if(b.Button("open",new RectangleF(g.X+34,g.Y+70,g.Width-68,25),"Open file"))b.Later(Browse);
   c.Write("or drop it here",new RectangleF(g.X,g.Y+103,g.Width,16),11,Skin.Gray(0x80),false,Side.Middle);
  }
  // ---- the bar at the bottom, and above it room for lists, hints and messages
@@ -843,17 +1002,19 @@ class Frame:Form {
   b.Top=r.Y;
   c.Veil(r,on,()=>{
    var t=b.On("go",r);
-   float d=c.Line;
-   c.Fill(r,Skin.Dark);c.Fill(Board.Inset(r,d,d),Skin.Rim);c.Fill(Board.Inset(r,2*d,2*d),Skin.Gray(0x17+(t.Held?-4:(int)(10*t.Glow))));
-   c.Sign(side==0?'\uE76B':'\uE76C',r.X+r.Width/2,r.Y+r.Height/2,17,Skin.Mix(Skin.Gray(0xA0),Skin.Gray(0xFF),t.Glow));
+   float d=c.Line,push=Math.Max(0,Math.Min(1,t.Press));
+   c.Fill(r,Skin.Dark);c.Fill(Board.Inset(r,d,d),Skin.Mix(Skin.Rim,Skin.Accent,.8f*push));c.Fill(Board.Inset(r,2*d,2*d),Skin.Gray(0x17+10*t.Glow-8*push));
+   c.Sign(side==0?'\uE76B':'\uE76C',r.X+r.Width/2+(side==0?-2:2)*push,r.Y+r.Height/2,17,Skin.Mix(Skin.Gray(0xA0),Skin.Gray(0xFF),t.Glow),1,1-.22f*t.Press);
    if(t.Clicked)b.Later(()=>Go(side));
-   if(Beside(side)!=null)b.Hint(r,Path.GetFileNameWithoutExtension(Beside(side))+(side==0?"\nPage Up":"\nPage Down"));
+   if(Beside(side)!=null)b.Hint(r,Path.GetFileNameWithoutExtension(Beside(side)));
   });
  }
- // Opens a file and switches full screen, at the right end. Returns where the next symbol goes.
+ // Switches full screen and opens a file, or closes the editor, at the right end. Returns where the next symbol goes.
  float DrawCommon(Board b,float x,float y){
-  if(b.Sign("wide",new RectangleF(x-=29,y-13,29,26),wide?'\uE73F':'\uE740',14,(wide?"Leave full screen":"Full screen")+"\nF11",!busy))b.Later(Wide);
-  if(b.Sign("open",new RectangleF(x-=29,y-13,29,26),'\uED25',15,"Open file\nCtrl+O",!busy))b.Later(Browse);
+  if(b.Sign("wide",new RectangleF(x-=29,y-13,29,26),wide?'\uE73F':'\uE740',14,wide?"Leave full screen":"Full screen",!busy))b.Later(Wide);
+  x-=29;
+  if(editing){if(b.Sign("leave",new RectangleF(x,y-13,29,26),'\uE711',13,"Close",!busy))b.Later(()=>Edit(false));}
+  else if(b.Sign("open",new RectangleF(x,y-13,29,26),'\uED25',15,"Open file",!busy))b.Later(Browse);
   return x;
  }
  void DrawPhoto(Board b,RectangleF r){
@@ -868,87 +1029,70 @@ class Frame:Form {
   float x=r.X+8,right=r.Right-6,y=r.Y+17;
   DrawTimeline(b,new RectangleF(r.X+20,y-4.5f,r.Width-40,9),open);
   y+=24+13*open;
-  bool playing=lastState==3;
-  if(b.Sign("play",new RectangleF(x,y-13,32,26),playing?Canvas.Pause:'\uF5B0',16,(playing?"Pause":"Play")+"\nSpace"))b.Later(Toggle);
-  if(b.Sign("mute",new RectangleF(x+=34,y-13,28,26),volume==0?'\uE74F':volume<34?'\uE993':volume<67?'\uE994':'\uE995',15,volume==0?"Sound on":"Mute")){
-   if(volume>0){restore=volume;Loud(0);}else Loud(restore);
-  }
-  var lane=new RectangleF(x+=33,y-3.5f,74,7);
-  var t=b.On("volume",Board.Inset(lane,-4,-8));
-  if(t.Held||t.Ended)Loud((int)Math.Round((b.X-lane.X)/lane.Width*100));
-  b.Meter(lane,volume/100f,null,t.Glow);
-  b.Hint(Board.Inset(lane,-4,-8),volume+"%",true);
-  x+=90;
+  bool playing=view.Playing;long length=Length;
+  if(b.Sign("play",new RectangleF(x,y-13,32,26),playing?Canvas.Pause:'\uF5B0',16,playing?"Pause":"Play"))b.Later(Toggle);
+  DrawVolume(b,x+=34,y);
+  x+=123;
   right=DrawCommon(b,right,y);
-  if(b.Sign("cut",new RectangleF(right-=29,y-13,29,26),'\uE8C6',14,"Cut and export",duration>0&&!busy,editing))Edit(!editing);
-  if(hasVoice&&b.Sign("voice",new RectangleF(right-=29,y-13,29,26),voice?'\uE720':'\uF781',14,voice?"Your voice is on":"Your voice is off",!busy)){
-   voice=!voice;VLC.ChooseSound(player,voice?0:1);
+  // The scissors open the editor, and in there they cut.
+  if(b.Sign("cut",new RectangleF(right-=29,y-13,29,26),'\uE8C6',14,reading?"Reading the film":editing?"Cut here":"Cut and export",!busy&&(editing?Cuttable:length>0),editing||reading))
+   b.Later(()=>{if(!editing)Edit(true);else if(open==1)Snip();});  // a double click only opens it
+  if(hasVoice)DrawVoice(b,right-=29,y);
+  if(editing){
+   float undo=b.Fade("undoing",cut.CanUndo,120);
+   var area=new RectangleF(right-=29,y-13,29,26);
+   if(undo>0)c.Veil(area,undo,()=>{if(b.Sign("undo",area,'\uE7A7',14,"Undo",!busy&&cut.CanUndo))b.Later(cut.Undo);});
   }
   var clock=new RectangleF(x,y-10,right-x-6,19);
-  if(lastState==7)c.Write("Cannot play this file",clock,12,Skin.Shade(Skin.Red,24));
-  else c.Write(Time(pos)+" / "+Time(duration),clock,12,Skin.Dim);
-  if(open>0)DrawExport(b,c.Snap(new RectangleF(r.X+13,y+27,r.Width-26,45)),open);
+  if(view.Failed)c.Write("Cannot play this file",clock,12,Skin.Shade(Skin.Red,24));
+  else c.Write(editing?Exact(film.At(at))+" / "+Exact(length):Time(place)+" / "+Time(length),clock,12,Skin.Dim);
+  if(open>0&&cut!=null){
+   var g=c.Snap(new RectangleF(r.X+13,y+27,r.Width-26,45));
+   c.Veil(Board.Inset(g,0,-10),open,()=>DrawExport(b,g));
+  }
+  if(!busy)Loud(volume+b.Rolled(r,5));
  }
- void DrawExport(Board b,RectangleF g,float open){
-  var c=b.C;
-  c.Veil(Board.Inset(g,0,-10),open,()=>{
-   b.Group(g,"Export");
-   float x=g.X+17,y=g.Y+25,right=g.Right-17;
-   if(b.Button("save",new RectangleF(right-=96,y-12,96,24),busy?"Cancel":"Save"))b.Later(Export);
-   if(busy){b.Meter(new RectangleF(x,y-3.5f,right-x-20,7),progress/100f,progress+"%");return;}
-   int chosen=b.Drop("quality",new RectangleF(x,y-10,154,20),qualities,preset);
-   if(chosen!=preset){preset=chosen;if(preset!=0)fastTrim=false;}
-   codec=b.Drop("codec",new RectangleF(x+166,y-10,84,20),codecs,codec,!fastTrim);
-   b.Hint(new RectangleF(x+166,y-10,84,20),"H.264 plays everywhere. HEVC and AV1 make smaller files.");
-   bool fast=b.Tick("fast",x+270,y,"Fast cut",fastTrim);
-   b.Hint(new RectangleF(x+265,y-10,90,20),"Copies the video without encoding it if both ends allow that");
-   if(fast!=fastTrim){fastTrim=fast;if(fast)preset=0;}
-  });
+ // A symbol that switches the sound off, and how loud it is.
+ void DrawVolume(Board b,float x,float y){
+  if(b.Sign("mute",new RectangleF(x,y-13,28,26),volume==0?'\uE74F':volume<34?'\uE993':volume<67?'\uE994':'\uE995',15,volume==0?"Sound on":"Mute")){
+   if(volume>0){restore=volume;Loud(0);}else Loud(restore);
+  }
+  var lane=new RectangleF(x+33,y-3.5f,74,7);
+  Loud((int)Math.Round(b.Slider("volume",lane,volume/100f)*100));
+  b.Hint(Board.Inset(lane,-4,-8),volume+"%",true);
  }
- // The whole clip from left to right. While the editor is open, both ends of the part to export can be moved.
+ void DrawVoice(Board b,float x,float y){
+  if(!b.Sign("voice",new RectangleF(x,y-13,29,26),voice?'\uE720':'\uF781',14,voice?"Your voice is on":"Your voice is off",!busy))return;
+  voice=!voice;view.Sound(volume,voice);
+ }
+ // The whole film from left to right.
  void DrawTimeline(Board b,RectangleF lane,float open){
   var c=b.C;lane=c.Snap(lane);
-  Func<long,float> at=ms=>(float)(lane.X+lane.Width*(double)ms/Math.Max(1,duration));
-  var area=Board.Inset(lane,-9,-8);
-  var t=b.On("time",area,duration>0&&!busy);
-  float toStart=Math.Abs(b.X-at(start)+3),toEnd=Math.Abs(b.X-at(end)-3);
-  int near=!editing||Math.Min(toStart,toEnd)>9?3:toStart<toEnd||toStart==toEnd&&b.X<at(start)?1:2;
-  if(t.Began){
-   drag=near;grip=near==1?b.X-at(start):near==2?b.X-at(end):0;nextPreview=0;
-   if(editing)Pause();
+  var area=Board.Inset(lane,-9,-7);long length=Length;
+  var t=b.On("time",area,length>0&&!busy);
+  if(editing)Pull(b,t,lane,area);
+  else{
+   long under=(long)(Math.Max(0,Math.Min(1,(b.X-lane.X)/lane.Width))*length);
+   if(t.Began)sliding=true;
+   if(sliding){
+    if(under!=place||t.Began)view.Seek(place=under,true);
+    if(!t.Held){sliding=false;view.Seek(place,false);}
+   }
+   if(length>0)b.Hint(area,Time(under),true);
   }
-  if(drag!=0){
-   long ms=Math.Max(0,Math.Min(duration,(long)((b.X-grip-lane.X)/lane.Width*duration))),gap=Math.Min(100,duration);
-   if(drag==1)ms=start=Math.Min(ms,end-gap);
-   if(drag==2)ms=end=Math.Max(ms,start+gap);
-   if(ms!=pos)pos=pending=ms;
-   near=drag;
-   if(!t.Held){drag=0;if(pending>=0)Seek(pending);}
-  }
-  if((t.Hover||t.Held)&&near!=3)b.Pointer=Cursors.SizeWE;
-  else if(duration>0)b.Hint(area,Time((long)(Math.Max(0,Math.Min(1,(b.X-lane.X)/lane.Width))*duration)),true);
   b.Meter(lane,0);
-  if(duration<=0)return;
-  // The lit part grows from what was played to what will be exported.
-  float from=c.Snap(lane.X+c.Line+(at(start)-lane.X-c.Line)*open),to=c.Snap(at(pos)+(at(end)-at(pos))*open);
-  if(to>lane.Right-c.Line)to=lane.Right-c.Line;
-  if(to>from)b.Bar(new RectangleF(from,lane.Y+c.Line,to-from,lane.Height-2*c.Line),t.Glow);
-  float d=c.Line,mark=c.Snap(at(pos)),over=c.Snap(3);  // whole pixels, so that it stands out equally far above and below
+  if(length<=0)return;
+  float now=b.Glide("place",(editing?film.At(at):place)/(float)length,(sliding||pulling)&&!t.Began||view.Playing);
+  float d=c.Line,left=lane.X+d,mark=c.Snap(lane.X+lane.Width*Math.Max(0,Math.Min(1,now))),to=Math.Min(mark,lane.Right-d),light=10*t.Glow+16*t.Press;
+  float over=c.Snap(3+t.Press);                    // whole pixels, so that it stands out equally far above and below
+  bool cutting=open>0&&cut!=null;
+  if(cutting){DrawParts(b,lane,Math.Max(left,to),open,light);DrawHandles(b,lane,open);}
+  else if(to>left)b.Bar(new RectangleF(left,lane.Y+d,to-left,lane.Height-2*d),light);
   c.Fill(new RectangleF(mark-2*d,lane.Y-over,4*d,lane.Height+2*over),Skin.Dark);
   c.Fill(new RectangleF(mark-d,lane.Y-over+d,2*d,lane.Height+2*over-2*d),Skin.Gray(0xF0));
-  if(open<=0)return;
-  over=c.Snap(5);
-  for(int side=1;side<3;side++){
-   var h=c.Snap(new RectangleF(side==1?at(start)-6:at(end),lane.Y-over,6,lane.Height+2*over));
-   int light=near==side&&(t.Hover||t.Held)?0x30:0;
-   c.Fill(h,Skin.Dark,open);c.Gradient(Board.Inset(h,d,d),Skin.Gray(0xB4+light),Skin.Gray(0x78+light),open);
-  }
-  string[] words={Stamp(start),((end-start)/1000d).ToString("0.00",CultureInfo.InvariantCulture)+" s",Stamp(end)};
-  float w0=c.Measure(words[0],10),w1=c.Measure(words[1],10),w2=c.Measure(words[2],10),low=lane.X-9,high=lane.Right+9;
-  float middle=Math.Max(low+w0+12,Math.Min(high-w2-12-w1,(at(start)+at(end)-w1)/2)),line=lane.Bottom+7;
-  c.Write(words[1],new RectangleF(middle,line,w1+2,13),10,Skin.Text,a:open);
-  c.Write(words[0],new RectangleF(Math.Max(low,Math.Min(at(start)-w0/2,middle-12-w0)),line,w0+2,13),10,Skin.Dim,a:open);
-  c.Write(words[2],new RectangleF(Math.Min(high-w2,Math.Max(at(end)-w2/2,middle+w1+12)),line,w2+2,13),10,Skin.Dim,a:open);
+  if(!cutting)return;
+  DrawSnip(b,lane);
+  c.Veil(new RectangleF(lane.X-14,lane.Bottom+6,lane.Width+28,17),open,()=>DrawPieces(b,lane));
  }
  // Tells what happened, for a few seconds.
  void Say(string title,string more=null,bool wrong=true,string about=null){
@@ -974,7 +1118,7 @@ class Frame:Form {
    c.Edge(r,Skin.Dark);c.Edge(Board.Inset(r,d,d),Skin.Light);c.Fill(inside,Skin.Group);
    c.Rainbow(new RectangleF(inside.X,inside.Y,inside.Width,2*d));
    var t=saved==null?new Touch():b.On("folder",new RectangleF(r.Right-36,r.Y+r.Height/2-13,28,26));
-   if(saved!=null)c.Sign('\uED25',r.Right-22,r.Y+r.Height/2+1,15,Skin.Mix(Skin.Gray(0xA0),Skin.Gray(0xFF),t.Glow));
+   if(saved!=null)c.Sign('\uED25',r.Right-22,r.Y+r.Height/2+1,15,Skin.Mix(Skin.Gray(0xA0),Skin.Gray(0xFF),t.Glow),1,1-.22f*t.Press);
    if(t.Clicked){string path=saved;b.Later(()=>Process.Start("explorer.exe","/select,\""+path+"\""));}
    if(!t.Hover&&b.On("message",r).Clicked)saidUntil=0;
    c.Sign(bad?'\uE7BA':'\uE73E',r.X+24,r.Y+r.Height/2+1,17,bad?Skin.Red:Skin.Accent);
@@ -984,18 +1128,33 @@ class Frame:Form {
  }
  // Everything the bar shows. It is drawn again when this changes or when something in it moves.
  string Look(){
-  long place=duration<=0?0:pos*bar.Canvas.Width/duration;
-  return String.Join(" ",file,reveal,wide,editing,busy,lastState,place,pos/1000,duration,start,end,volume,hasVoice,progress,saidUntil);
+  if(!reveal||view==null)return reveal+" "+file+" "+saidUntil;
+  long length=Length;
+  return String.Join(" ",file,wide,reading,busy,view.Playing,view.Failed,length<=0?0:place*bar.Canvas.Width/length,place/1000000,length,volume,hasVoice,voice,saidUntil,editing?at+" "+cut.Version:"");
  }
  void Beat(){
   Watch();RefreshTime();
+  bool working=busy&&gauge.Beat();
   string now=Look();
-  if(now!=look||bar.Board.Due){look=now;bar.Draw();}
+  if(now!=look||working||bar.Board.Due){look=now;bar.Draw();}
   now=arrows+Beside(0)+"|"+Beside(1);
   if(now!=sideLook){sideLook=now;foreach(var side in sides)side.Draw();}
   else foreach(var side in sides)if(side.Board.Due)side.Draw();
   if(!wide&&board.Due)Invalidate();
-  tick.Interval=bar.Visible||!wide&&!board.Resting?16:file==null?80:50;
+  // What moves is drawn with every picture of the monitor. Otherwise it is enough to look now and then.
+  bool runs=view!=null&&view.Busy||Plays&&bar.Visible||busy||sliding||pulling||bar.Board.Moving||!wide&&board.Moving||sides.Any(s=>s.Board.Moving);
+  if(runs)moving.Set();
+  tick.Interval=runs?100:bar.Visible||!wide&&!board.Resting?16:file==null?80:50;
+ }
+ // The timer of Windows is too coarse for a movement: this waits for the monitor.
+ void Pulse(){
+  var beat=(Action)Beat;
+  for(;;){
+   moving.WaitOne();
+   if(closing)return;
+   if(DwmFlush()!=0)System.Threading.Thread.Sleep(7);
+   try{BeginInvoke(beat);}catch(InvalidOperationException){return;}
+  }
  }
  // In full screen the bar goes away while the mouse rests, in the window only the arrows do.
  void Watch(){
@@ -1004,30 +1163,29 @@ class Frame:Form {
   if(mouse!=lastMouse){lastMouse=mouse;idle.Restart();}
   bool moved=idle.ElapsedMilliseconds<2200||MouseButtons!=MouseButtons.None||sides.Any(s=>s.Touched);
   if(show&&wide&&free)show=moved||bar.Contains(mouse);
-  if(show&&!reveal)lastPoll=-100;
   reveal=show;
   arrows=show&&free&&(wide||moved&&Bounds.Contains(mouse));
  }
- void Edit(bool on){
-  if(busy||on&&duration<=0)return;
-  editing=on;idle.Restart();
-  if(on)Pause();
- }
- void Pause(){VLC.libvlc_media_player_set_pause(player,1);}
  void Loud(int value){
   value=Math.Max(0,Math.Min(100,value));
   if(value==volume)return;
-  volume=value;VLC.libvlc_audio_set_volume(player,volume);
+  volume=value;if(view!=null)view.Sound(volume,voice);
  }
  protected override bool ProcessCmdKey(ref Message m,Keys k){
+  moving.Set();
   if(k==(Keys.Control|Keys.O)){Browse();return true;}
-  if(k==Keys.Escape&&bar.Board.Listing){bar.Board.CloseList();return true;}
-  if(k==Keys.Escape&&editing&&!busy){Edit(false);return true;}
+  if(editing){
+   if(k==Keys.Escape&&bar.Board.Listing){bar.Board.CloseList();return true;}
+   if(EditKey(k))return true;
+   if(k==Keys.Escape){if(busy)Save();else Edit(false);return true;}
+  }
   if(wide&&k==Keys.Escape||k==Keys.F11&&(wide||file!=null)){Wide();return true;}
   if(file!=null&&!editing&&(k==Keys.PageUp||k==Keys.PageDown||picture&&(k==Keys.Left||k==Keys.Right))){Go(k==Keys.PageUp||k==Keys.Left?0:1);return true;}
   if(file!=null&&!picture){
    if(k==Keys.Space){Toggle();return true;}
-   if(k==Keys.Left||k==Keys.Right){Seek(pos+(k==Keys.Right?5000:-5000));return true;}
+   if(k==Keys.E&&!editing){Edit(true);return true;}
+   if(k==Keys.Left||k==Keys.Right){view.Seek(place=Math.Max(0,Math.Min(Length,place+(k==Keys.Right?5000000:-5000000))),false);return true;}
+   if(k==Keys.Up||k==Keys.Down){Loud(volume+(k==Keys.Up?5:-5));return true;}
   }
   return base.ProcessCmdKey(ref m,k);
  }
@@ -1073,36 +1231,35 @@ class Frame:Form {
    path=Path.GetFullPath(path);if(!File.Exists(path))throw new IOException("The file is not there.");
    int version=++loadVersion;
    bool pic=Among(photos,path);
+   if(!pic)own.Prepare();
    Bitmap img=pic?await Task.Run(()=>ReadPhoto(path)):null;
+   var found=pic?null:await Task.Run(()=>Film.Quick(path));
    if(version!=loadVersion||IsDisposed||busy){if(img!=null)img.Dispose();return;}
-   VLC.libvlc_media_player_stop(player);
+   if(view!=null)view.Close();
    if(photo.Image!=null){var old=photo.Image;photo.Image=null;old.Dispose();}
    bool first=file==null;
-   file=path;picture=pic;editing=false;cutting=cut&&!pic;
+   if(editing)Edit(false);
+   Forget();
+   view=pic?null:OwnView.Can(found)?(Viewer)own:other;
+   file=path;picture=pic;film=found;
    spot=Find(path);Survey();
-   lastSample=pending=-1;lastState=-1;lastPoll=-100;holdUntil=0;
-   duration=start=end=pos=0;drag=0;
-   voice=true;hasVoice=false;
-   idle.Restart();photo.Visible=picture;video.Visible=!picture;
+   place=0;sliding=false;
+   voice=true;hasVoice=film!=null&&film.Voice;
+   idle.Restart();Choose();
    if(first&&!wide&&!cut)Wide();else Arrange();
    if(pic){photo.Image=img;return;}
-   P media=VLC.libvlc_media_new_path(vlc,System.Text.Encoding.UTF8.GetBytes(path+"\0"));
-   if(media==P.Zero)throw new IOException("The video cannot be read.");
-   VLC.libvlc_media_add_option(media,System.Text.Encoding.UTF8.GetBytes(":avcodec-hw=any\0"));
-   VLC.libvlc_media_player_set_media(player,media);VLC.libvlc_media_release(media);
-   if(VLC.libvlc_media_player_play(player)<0)throw new IOException("The video cannot be played.");
-   VLC.libvlc_audio_set_volume(player,cutting?0:volume);
-   bool found=await Task.Run(()=>HasVoice(path));
-   if(version==loadVersion&&!IsDisposed)hasVoice=found;
+   view.Film=film;view.Sound(volume,voice);view.Open(path,0,!cut);
+   if(cut)Edit(true);
   }catch(Exception ex){
    Say("Cannot open "+Path.GetFileName(path),ex.Message);
    if(file==null&&wide)Wide();
   }
  }
+ void Choose(){photo.Visible=picture;own.Panel.Visible=view==own;other.Panel.Visible=view==other;}
  public static Bitmap ReadPhoto(string path){
   if(new[]{".webp",".heic",".heif",".avif"}.Contains(Path.GetExtension(path).ToLowerInvariant())){
-   var info=new ProcessStartInfo(Path.Combine(Application.StartupPath,"ffmpeg.exe"),
-    "-nostdin -v error -i \""+path+"\" -frames:v 1 -c:v png -compression_level 1 -f image2pipe pipe:1"){
+   var info=new ProcessStartInfo(Path.Combine(Tools.Folder,Tools.Ffmpeg),
+    "-nostdin -v error -i \""+path+"\" -frames:v 1 -sws_flags bicubic+accurate_rnd+full_chroma_int -c:v png -compression_level 1 -f image2pipe pipe:1"){
     UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
    using(var p=Process.Start(info))
    using(var bytes=new MemoryStream()){
@@ -1137,180 +1294,44 @@ class Frame:Form {
   if(!String.Equals(target,file,StringComparison.OrdinalIgnoreCase))return false;
   Say("Choose another name","The original stays as it is.");return true;
  }
- void Toggle(){
-  int state=VLC.libvlc_media_player_get_state(player);
-  if(state==6||state==7){VLC.libvlc_media_player_stop(player);VLC.libvlc_media_player_play(player);}
-  else VLC.libvlc_media_player_pause(player);
- }
- void Seek(long t){
-  if(duration<=0)return;
-  if(VLC.libvlc_media_player_get_state(player)==6){Toggle();if(editing)Pause();}
-  t=Math.Max(0,Math.Min(duration,t));
-  pending=-1;lastSample=-1;holdUntil=timeline.ElapsedMilliseconds+160;
-  pos=t;
-  VLC.libvlc_media_player_set_time(player,Math.Max(0,Math.Min(duration-1,t)));
- }
- static string Time(long ms){return TimeSpan.FromMilliseconds(ms).ToString(ms<3600000?@"m\:ss":@"h\:mm\:ss");}
- static string Stamp(long ms){return TimeSpan.FromMilliseconds(ms).ToString(ms<3600000?@"m\:ss\.ff":@"h\:mm\:ss\.ff");}
+ void Toggle(){if(editing)PlayParts();else view.Play(!view.Playing);}
+ bool Plays{get{return view!=null&&view.Playing;}}
+ long Length{get{return !editing&&view.Length>0?view.Length:film==null?0:film.Length;}}
+ static string Time(long us){return TimeSpan.FromMilliseconds(us/1000).ToString(us<3600000000?@"m\:ss":@"h\:mm\:ss");}
+ // To the hundredth of a second.
+ static string Exact(long us){return TimeSpan.FromMilliseconds((us+500)/1000).ToString(us<3599999500?@"m\:ss\.ff":@"h\:mm\:ss\.ff");}
+ // Looks where the film is. While the mouse moves the mark, that counts.
  void RefreshTime(){
-  if(file==null||picture||WindowState==FormWindowState.Minimized)return;
-  long now=timeline.ElapsedMilliseconds;
-  if(drag!=0){
-   // The mark follows every move. Only decode the most recent preview.
-   if(pending>=0&&now>=nextPreview){Seek(pending);nextPreview=now+120;}
-   return;
+  if(view==null)return;
+  view.Beat();
+  if(view.Failed){
+   if(view!=own)return;
+   // VLC knows almost everything.
+   bool play=view.Playing;view.Close();view=other;Choose();
+   view.Film=film;view.Sound(volume,voice);view.Open(file,place,play);told=-1;
+   if(editing&&copying==null)Copy();
   }
-  if(!bar.Visible&&now-lastPoll<400)return;
-  if(now-lastPoll>=80){
-   lastPoll=now;
-   int state=VLC.libvlc_media_player_get_state(player);
-   if(duration==0){
-    long len=VLC.libvlc_media_player_get_length(player);
-    if(len>0)duration=end=len;
-   }
-   if(state!=lastState){
-    lastState=state;lastSample=-1;
-    voiceDue=!voice;  // a file that starts over begins with its first track
-   }
-   if(voiceDue&&state==3)voiceDue=!VLC.ChooseSound(player,1);
-   if(now>=holdUntil){
-    long sample=state==6?duration:Math.Max(0,VLC.libvlc_media_player_get_time(player));
-    if(sample!=lastSample){lastSample=sample;sampledAt=now;}
-    if(cutting&&state==3&&sample>0){cutting=false;Edit(true);VLC.libvlc_audio_set_volume(player,volume);Seek(0);}
-   }
-  }
-  if(lastSample<0)return;
-  long elapsed=lastState==3?Math.Min(350,now-sampledAt):0;
-  pos=Math.Min(duration,lastSample+elapsed);
+  if(sliding||pulling)return;
+  place=Math.Max(0,Math.Min(Length,view.Position));
+  if(editing)Skim();
  }
- public static string Args(string src,string dest,long from,long to,int mode,int attempt,bool gpu=false,int codec=0,int sound=0){
-  double seconds=(to-from)/1000d;
-  int audio=160;
-  string options="-crf 18 -fps_mode passthrough";
-  string filter="pad=ceil(iw/2)*2:ceil(ih/2)*2";
-  if(mode==1){
-   options="-crf 23";
-   filter="scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=60";
-  }
-  if(mode==2){
-   double budget=75200/seconds;
-   audio=budget>900?96:budget>350?64:32;
-   int rate=(int)Math.Min(16000,(budget-audio)*Math.Pow(.78,attempt));
-   if(rate<48)throw new IOException("Select a shorter clip to fit 10 MB.");
-   int height=rate>3500?1080:rate>1200?720:rate>500?480:rate>200?360:240;
-   filter="scale=-2:'min("+height+",trunc(ih/2)*2)',fps="+(rate>3500?60:rate>350?30:20);
-   options="-b:v "+rate+"k -maxrate "+rate+"k -bufsize "+rate+"k";
-  }
-  string encoder=new[]{"libx264 -preset fast","libx265 -preset fast","libaom-av1 -cpu-used 8 -row-mt 1"+(mode==2?"":" -b:v 0")}[codec];
-  if(gpu){
-   encoder=new[]{"h264_nvenc","hevc_nvenc","av1_nvenc"}[codec]+" -preset p4 -tune hq -rc vbr";
-   if(mode==0)options="-cq 27 -b:v 0 -fps_mode passthrough";
-   if(mode==1)options="-cq 31 -b:v 0 -maxrate 5M -bufsize 10M";
-  }
-  if(codec==1)encoder+=" -tag:v hvc1";
-  return String.Format(CultureInfo.InvariantCulture,
-   "-nostdin -hide_banner -loglevel error -progress pipe:1 -ss {0} -i \"{1}\" -t {2} -map 0:v:0 -map 0:a:{8}? -c:v {7} -pix_fmt yuv420p {3} -vf \"{4}\" -c:a aac -ac 2 -b:a {5}k -movflags +faststart -n \"{6}\"",
-   from/1000M,src,seconds,options,filter,audio,dest,encoder,sound);
- }
- static string Ask(string path,string seek,string flags){
-  var info=new ProcessStartInfo(Path.Combine(Application.StartupPath,"ffmpeg.exe"),
-   "-nostdin -v error -copyts "+seek+" -i \""+path+"\" "+flags+" -"){
-   UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true};
-  using(var p=Process.Start(info)){
-   var output=p.StandardOutput.ReadToEndAsync();
-   var errors=p.StandardError.ReadToEndAsync();
-   if(!p.WaitForExit(8000)){p.Kill();return "";}
-   return p.ExitCode==0?output.Result.Trim():"";
-  }
- }
- // The video packets from a moment on: when the first one begins, when the last one ends, both in seconds.
- static bool Packets(string path,long from,bool one,out double first,out double last,out bool key){
-  first=double.MaxValue;last=0;key=false;
-  double unit=0;
-  foreach(string line in Ask(path,from>0?"-ss "+(from/1000M).ToString(CultureInfo.InvariantCulture):"","-map 0:v:0 -c copy"+(one?" -frames:v 1":"")+" -f framecrc").Split('\n')){
-   if(line.StartsWith("#tb 0: ")){
-    var parts=line.Substring(7).Trim().Split('/');
-    unit=double.Parse(parts[0],CultureInfo.InvariantCulture)/double.Parse(parts[1],CultureInfo.InvariantCulture);
-   }
-   var fields=line.Split(',');
-   long at,lasts;
-   if(line.StartsWith("#")||fields.Length<6||!long.TryParse(fields[2],out at)||!long.TryParse(fields[3],out lasts))continue;
-   if(first==double.MaxValue)key=!line.Contains("F=");  // only packets that are no key frames have flags there
-   first=Math.Min(first,at*unit);last=Math.Max(last,(at+lasts)*unit);
-  }
-  return unit>0&&first<double.MaxValue;
- }
- // Clips of the overlay keep the game and the voice on tracks of their own behind the one with everything.
- public static bool HasVoice(string path){
-  return String.Join("/",Ask(path,"","-map 0:a? -c copy -t 0 -f ffmetadata").Split('\n').Select(s=>s.Trim()).Where(s=>s.StartsWith("handler_name=")))=="handler_name=All sound/handler_name=Game/handler_name=Microphone";
- }
- public static bool Aligned(string path,long ms){
-  if(ms==0)return true;
-  double first,last;bool key;
-  return Packets(path,ms,true,out first,out last,out key)&&key&&Math.Abs(first*1000-ms)<1;
- }
- public static bool ClipMatches(string path,long length){
-  double start,end,unused;bool key;
-  return Packets(path,0,true,out start,out unused,out key)&&Packets(path,Math.Max(0,length-1000),false,out unused,out end,out key)&&
-   Math.Abs(start)<.002&&Math.Abs((end-start)*1000-length)<2;
- }
- public static string CopyArgs(string src,string dest,long from,long to,int sound=0){
-  return String.Format(CultureInfo.InvariantCulture,
-   "-nostdin -v error -progress pipe:1 -ss {0} -i \"{1}\" -t {2} -map 0:v:0 -map 0:a:{4}? -c:v copy -c:a aac -b:a 192k -movflags +faststart -n \"{3}\"",
-   from/1000M,src,(to-from)/1000M,dest,sound);
- }
- readonly bool[] gpuFailed=new bool[3];
- void Export(){
-  if(busy){cancel=true;try{if(job!=null)job.Kill();}catch(InvalidOperationException){}return;}
-  if(end<=start)return;
-  using(var d=new SaveFileDialog{Filter="MP4|*.mp4",FileName=Path.GetFileNameWithoutExtension(file)+"-edit.mp4"}){
-   if(d.ShowDialog()!=DialogResult.OK||Same(d.FileName))return;
-   if(!d.FileName.EndsWith(".mp4",StringComparison.OrdinalIgnoreCase)){Say("The name must end in .mp4");return;}
-   ExportTo(d.FileName);
-  }
- }
- async void ExportTo(string target){
-  string tmp=Path.Combine(Path.GetDirectoryName(target),Guid.NewGuid().ToString("N")+".mp4");
-  decimal length=(end-start)/1000M;
-  busy=true;cancel=false;progress=0;
+}
+// What the player remembers until the next time. The settings of the overlay lie beside it.
+static class Kept {
+ public static string File=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),@"Frame\player.ini");
+ static readonly SortedDictionary<string,int> values=new SortedDictionary<string,int>();
+ public static int Get(string name,int otherwise,int least,int most){int v;return values.TryGetValue(name,out v)?Math.Max(least,Math.Min(most,v)):otherwise;}
+ public static void Set(string name,int value){values[name]=value;}
+ public static void Load(){
   try{
-   bool tryGpu=!gpuFailed[codec];
-   bool copyClip=fastTrim&&await Task.Run(()=>Aligned(file,start)&&(end==duration||Aligned(file,end)));
-   if(cancel)return;
-   for(int attempt=0;;)using(job=new Process()){
-    job.StartInfo=new ProcessStartInfo(Path.Combine(Application.StartupPath,"ffmpeg.exe"),
-     copyClip?CopyArgs(file,tmp,start,end,voice?0:1):Args(file,tmp,start,end,preset,attempt,tryGpu,codec,voice?0:1)){
-     UseShellExecute=false,CreateNoWindow=true,RedirectStandardError=true,RedirectStandardOutput=true};
-    progress=0;
-    job.Start();
-    var errors=job.StandardError.ReadToEndAsync();
-    string line;
-    while((line=await job.StandardOutput.ReadLineAsync())!=null){
-     long us;
-     if(line.StartsWith("out_time_us=")&&long.TryParse(line.Substring(12),out us))progress=(int)Math.Min(99,Math.Max(0,us/(length*10000)));
-    }
-    await Task.Run(()=>job.WaitForExit());
-    string message=await errors;
-    if(cancel)return;
-    if(copyClip){
-     bool valid=job.ExitCode==0&&await Task.Run(()=>ClipMatches(tmp,end-start));
-     if(cancel)return;
-     if(!valid){copyClip=false;File.Delete(tmp);continue;}
-    }
-    if(job.ExitCode!=0&&tryGpu){tryGpu=false;File.Delete(tmp);continue;}  // the processor takes over
-    if(job.ExitCode!=0)throw new IOException(message.Length==0?"The video could not be encoded.":message.Substring(0,Math.Min(500,message.Length)));
-    if(preset==2&&new FileInfo(tmp).Length>=10000000){
-     if(attempt++>=3)throw new IOException("Select a shorter clip to fit 10 MB.");
-     File.Delete(tmp);continue;
-    }
-    if(!copyClip&&!tryGpu)gpuFailed[codec]=true;
-    if(File.Exists(target))File.Replace(tmp,target,null);else File.Move(tmp,target);
-    Saved(target);break;
+   foreach(string line in System.IO.File.ReadAllLines(File)){
+    var parts=line.Split('=');int value;
+    if(parts.Length==2&&int.TryParse(parts[1],NumberStyles.AllowLeadingSign,CultureInfo.InvariantCulture,out value))values[parts[0]]=value;
    }
-  }catch(Exception ex){Say("The export failed",ex.Message);}
-  finally{
-   job=null;busy=false;
-   try{File.Delete(tmp);}catch(IOException){}
-  }
+  }catch(IOException){}catch(UnauthorizedAccessException){}
+ }
+ public static void Save(){
+  try{Directory.CreateDirectory(Path.GetDirectoryName(File));System.IO.File.WriteAllLines(File,values.Select(v=>v.Key+"="+v.Value.ToString(CultureInfo.InvariantCulture)));}
+  catch(IOException){}catch(UnauthorizedAccessException){}
  }
 }

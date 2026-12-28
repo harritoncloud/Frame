@@ -1,5 +1,6 @@
 // The entry of the program: what the command line asks for, and that it runs only once.
 #include "app.h"
+#include "film.h"
 #include "settings.h"
 #include "shell.h"
 #include <ole2.h>
@@ -55,15 +56,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     bool quit = false, uninstall = false;
     std::wstring user;  // who shall be allowed to count frames
     int count = 0;
-    LPWSTR* words = CommandLineToArgvW(GetCommandLineW(), &count);
-    for (int i = 1; words && i < count; i++) {
-        std::wstring word = words[i];
-        if (word == L"--background") options.background = true;
-        if (word == L"--quit") quit = true;
-        if (word == L"--uninstall") quit = uninstall = true;
-        if (word == L"--allow-frames" && i + 1 < count) user = words[++i];
+    LPWSTR* list = CommandLineToArgvW(GetCommandLineW(), &count);
+    const std::vector<std::wstring> words(list, list + (list ? count : 0));
+    LocalFree(list);
+    if (const int saved = saveFilm(words); saved >= 0) return saved;  // the player wants something from the card
+    for (size_t i = 1; i < words.size(); i++) {
+        if (words[i] == L"--background") options.background = true;
+        if (words[i] == L"--quit") quit = true;
+        if (words[i] == L"--uninstall") quit = uninstall = true;
+        if (words[i] == L"--allow-frames" && i + 1 < words.size()) user = words[++i];
     }
-    LocalFree(words);
 
     Handle single(CreateMutexW(nullptr, FALSE, L"Local\\Frame.Overlay"));
     const DWORD state = GetLastError();

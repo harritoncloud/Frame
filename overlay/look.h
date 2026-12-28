@@ -2,7 +2,7 @@
 #include "canvas.h"
 
 // The look of everything Frame draws: dark, square, with thin lines.
-constexpr Color kDark = gray(0x0C), kLight = gray(0x3C), kRim = gray(0x32), kGroup = gray(0x17), kText = gray(0xCD), kDim = gray(0x98), kFaint = gray(0x70), kRed = rgb(0xD8403A);
+constexpr Color kDark = gray(0x0C), kLight = gray(0x3C), kRim = gray(0x32), kGroup = gray(0x17), kText = gray(0xCD), kDim = gray(0x98), kRed = rgb(0xD8403A);
 
 // A small window. Returns the inside, below the coloured line.
 inline Rect drawBox(Canvas& c, Rect r, float opacity, bool line = true) {

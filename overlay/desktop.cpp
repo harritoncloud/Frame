@@ -24,21 +24,26 @@ std::vector<Found> outputs() {
     return list;
 }
 
+// How a monitor hangs on its card. There are several ways if others show the same picture.
+std::vector<DISPLAYCONFIG_PATH_INFO> pathsOf(const wchar_t* device) {
+    UINT32 paths = 0, modes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes)) return {};
+    std::vector<DISPLAYCONFIG_PATH_INFO> list(paths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> mode(modes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, list.data(), &modes, mode.data(), nullptr)) return {};
+    list.resize(paths);
+    std::erase_if(list, [&](const DISPLAYCONFIG_PATH_INFO& path) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+        name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name, path.sourceInfo.adapterId, path.sourceInfo.id};
+        return DisplayConfigGetDeviceInfo(&name.header) || wcscmp(name.viewGdiDeviceName, device);
+    });
+    return list;
+}
+
 double refreshOf(const wchar_t* device) {
     // The exact rate, for example 143.97 Hz. The older call below rounds it.
-    UINT32 paths = 0, modes = 0;
-    if (!GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes)) {
-        std::vector<DISPLAYCONFIG_PATH_INFO> path(paths);
-        std::vector<DISPLAYCONFIG_MODE_INFO> mode(modes);
-        if (!QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, path.data(), &modes, mode.data(), nullptr))
-            for (UINT32 i = 0; i < paths; i++) {
-                DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
-                name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name, path[i].sourceInfo.adapterId, path[i].sourceInfo.id};
-                auto& rate = path[i].targetInfo.refreshRate;
-                if (!DisplayConfigGetDeviceInfo(&name.header) && !wcscmp(name.viewGdiDeviceName, device) && rate.Numerator && rate.Denominator)
-                    return double(rate.Numerator) / rate.Denominator;
-            }
-    }
+    for (auto& path : pathsOf(device))
+        if (auto& rate = path.targetInfo.refreshRate; rate.Numerator && rate.Denominator) return double(rate.Numerator) / rate.Denominator;
     DEVMODEW mode{};
     mode.dmSize = sizeof mode;
     if (EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1) return mode.dmDisplayFrequency;
@@ -46,17 +51,9 @@ double refreshOf(const wchar_t* device) {
 }
 
 float whiteLevel(const wchar_t* device) {
-    UINT32 paths = 0, modes = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes)) return 2.5f;
-    std::vector<DISPLAYCONFIG_PATH_INFO> path(paths);
-    std::vector<DISPLAYCONFIG_MODE_INFO> mode(modes);
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, path.data(), &modes, mode.data(), nullptr)) return 2.5f;
-    for (UINT32 i = 0; i < paths; i++) {
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
-        name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name, path[i].sourceInfo.adapterId, path[i].sourceInfo.id};
-        if (DisplayConfigGetDeviceInfo(&name.header) || wcscmp(name.viewGdiDeviceName, device)) continue;
+    for (auto& path : pathsOf(device)) {
         DISPLAYCONFIG_SDR_WHITE_LEVEL level{};
-        level.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof level, path[i].targetInfo.adapterId, path[i].targetInfo.id};
+        level.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof level, path.targetInfo.adapterId, path.targetInfo.id};
         if (!DisplayConfigGetDeviceInfo(&level.header) && level.SDRWhiteLevel) return level.SDRWhiteLevel / 1000.0f;
     }
     return 2.5f;
@@ -77,6 +74,28 @@ std::vector<MonitorInfo> listMonitors() {
         list.push_back(std::move(m));
     }
     return list;
+}
+
+std::wstring deviceOf(HMONITOR monitor) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof info;
+    return GetMonitorInfoW(monitor, &info) ? info.szDevice : L"";
+}
+
+HMONITOR monitorOf(const std::wstring& device) {
+    DEVMODEW mode{};
+    mode.dmSize = sizeof mode;
+    if (!EnumDisplaySettingsW(device.c_str(), ENUM_CURRENT_SETTINGS, &mode)) return nullptr;
+    return MonitorFromPoint({mode.dmPosition.x, mode.dmPosition.y}, MONITOR_DEFAULTTONULL);
+}
+
+std::wstring modelOf(const std::wstring& device) {
+    for (auto& path : pathsOf(device.c_str())) {
+        DISPLAYCONFIG_TARGET_DEVICE_NAME name{};
+        name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof name, path.targetInfo.adapterId, path.targetInfo.id};
+        if (!DisplayConfigGetDeviceInfo(&name.header) && *name.monitorFriendlyDeviceName) return name.monitorFriendlyDeviceName;
+    }
+    return {};
 }
 
 void raiseGpuPriority() {

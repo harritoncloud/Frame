@@ -6,7 +6,12 @@ namespace {
 constexpr float kTabs = 75, kTab = 64, kMarginX = 19, kMarginY = 20, kGap = 20;
 constexpr float kBox = 17, kLabel = 37;  // where squares and names begin inside a group
 
+constexpr int kLeastFps = 5;
+
 std::wstring percent(int v) { return textf(L"%d%%", v); }
+
+// As many as the monitor shows stay as many when it gets another rate.
+int fpsOf(int wanted, double refresh) { return wanted >= std::lround(refresh) ? 0 : std::max(kLeastFps, wanted); }
 
 // The hue goes from 0 to 6, the other two from 0 to 1.
 Color fromHue(float h, float s, float v) {
@@ -49,6 +54,7 @@ void Panel::opened(Page page, Tab tab) {
 
 void Panel::opened() {
     reset();
+    gone_ = {};
     sure_.clear();
     asleep_ = viewing_;
     moving_ = false;
@@ -56,19 +62,23 @@ void Panel::opened() {
 
 void Panel::closed() {
     if (grabbing_ >= 0) grab(-1);
-    listening_ = false;
+    listening_ = watching_ = false;
     host_.listen(false);
+    host_.watchNvidia(false);
     if (!asleep_) left_ = data_.clip.position;
     Settings s = host_.settings();
-    if (s.panelPage == (int)page_ && s.panelTab == (int)tab_) return;
+    const Settings before = s;
     s.panelPage = (int)page_;
     s.panelTab = (int)tab_;
-    host_.change(s);
+    s.panelCard = (int)card_;
+    if (typed_.id == id("fps") && !typed_.text.empty()) s.fps = fpsOf(_wtoi(typed_.text.c_str()), data_.refresh);
+    if (!(s == before)) host_.change(s);
 }
 
 bool Panel::settle() {
     const bool any = Controls::settle();
     host_.listen(listening_);
+    host_.watchNvidia(watching_);
     return any;
 }
 
@@ -79,6 +89,7 @@ void Panel::grab(int key) {
 }
 
 bool Panel::key(int code, int modifiers) {
+    if (type(code, modifiers)) return true;
     if (grabbing_ < 0) {
         const bool clip = viewing_ && page_ == Page::Gallery;
         if (code != VK_ESCAPE) return clip && !open_.id && !modifiers && clipKey(code);
@@ -127,13 +138,15 @@ Rect Panel::box(Rect r, const std::wstring& title) {
     return r.inset(2 * d, 2 * d);
 }
 
-// One line of the list of pages.
+// One line of the list of pages. What lies behind the chosen one is drawn by the list, because it moves.
 bool Panel::line(uint32_t key, Rect r, const std::wstring& label, bool selected, wchar_t sign) {
     Touch t = touch(key, r);
-    if (selected || t.glow > 0) c_->fill(r, gray(0x1D, selected ? 1.f : 0.6f * t.glow));
-    const Color color = selected ? accent_ : shade(kText, int(20 * t.glow));
-    c_->icon(sign, r.x + 21, r.cy(), 15, selected ? accent_ : mix(gray(0x8C), gray(0xC0), t.glow));
-    c_->text(label, {r.x + 40, r.y, r.w - 44, r.h - 1}, selected ? kBold : kPlain, color);
+    const float on = ease(key + 1, selected ? 1.f : 0.f, 22);
+    if (t.glow > 0 && on < 1) c_->fill(r, gray(0x1D, 0.6f * t.glow * (1 - on)));
+    if (t.press) c_->turn(r.x + 21, r.cy(), 1 - 0.2f * t.press);
+    c_->icon(sign, r.x + 21, r.cy(), 15, mix(mix(gray(0x8C), gray(0xC0), t.glow), accent_, on));
+    if (t.press) c_->straight();
+    c_->text(label, {r.x + 40 + c_->line() * std::round(std::max(0.f, t.press)), r.y, r.w - 44, r.h - 1}, selected ? kBold : kPlain, mix(shade(kText, int(20 * t.glow)), accent_, on));
     return t.clicked;
 }
 
@@ -141,19 +154,21 @@ bool Panel::line(uint32_t key, Rect r, const std::wstring& label, bool selected,
 
 int Panel::megabits() const {
     if (s_.megabits) return s_.megabits;
-    int h = s_.height && s_.height < data_.screenHeight ? s_.height : data_.screenHeight, w = data_.screenWidth * h / std::max(1, data_.screenHeight);
-    double fps = s_.fps && s_.fps <= data_.refresh * 1.01 ? s_.fps : data_.refresh;
-    return suggestedMegabits((Codec)s_.codec, w, h, fps);
+    const VideoShape s = shape();
+    return suggestedMegabits((Codec)s_.codec, s.width, s.height, s.fps);
 }
 
 void Panel::frame(Canvas& canvas, float width, float height, Ticks time) {
     begin(canvas, width, height, time);
     const Rect screen{0, 0, width, height};
-    listening_ = false;
+    listening_ = watching_ = false;
     data_ = host_.look();
     s_ = host_.settings();
+    n_ = data_.nvidia.now;
     accent_ = rgb(s_.color);
     const Settings before = s_;
+    const NvidiaSettings had = n_;
+    if (page_ == Page::Nvidia && !data_.nvidia.there) page_ = Page::Capture;
     groupsDrawn_.clear();
     const bool covered = open_.id || box_.id;
     if (time_ > sureUntil_) sure_.clear();
@@ -196,6 +211,10 @@ void Panel::frame(Canvas& canvas, float width, float height, Ticks time) {
         host_.change(s_);
         again_ = true;
     }
+    if (!(n_ == had)) {
+        host_.setNvidia(n_);
+        again_ = true;
+    }
 }
 
 void Panel::window() {
@@ -216,6 +235,7 @@ void Panel::window() {
         if (page == (int)Page::Capture) capture(r);
         else if (page == (int)Page::Gallery) gallery(r);
         else if (page == (int)Page::Interface) overlay(r);
+        else if (page == (int)Page::Nvidia) nvidia(r);
         else settings(r);
     });
 }
@@ -251,7 +271,10 @@ void Panel::corner() {
 }
 
 void Panel::tabs(Rect r) {
-    const float d = c_->line(), from = c_->snap(r.y + 10 + kTab * (int)page_), to = c_->snap(from + kTab);
+    // Without NVIDIA's driver there is no page for it.
+    auto place = [&](int page) { return float(page - (page > (int)Page::Nvidia && !data_.nvidia.there)); };
+    auto at = [&](float place) { return r.y + 10 + kTab * place; };
+    const float d = c_->line(), from = c_->snap(at(ease(id("tabs"), place((int)page_), 20))), to = c_->snap(from + kTab);
     // The chosen one opens to the right. What is above and below it is a dark block with a lit edge.
     auto block = [&](float top, float bottom, bool lower) {
         Rect b{r.x, top, r.w, bottom - top};
@@ -262,13 +285,18 @@ void Panel::tabs(Rect r) {
     };
     block(r.y, from, false);
     block(to, r.bottom() + d, true);
-    static const struct { wchar_t sign; const wchar_t* name; } pages[] = {{symbol::Video, L"Capture"}, {symbol::Pictures, L"Gallery"}, {symbol::Screen, L"In-game interface"}, {symbol::Settings, L"Settings"}};
+    static const struct { wchar_t sign; const wchar_t* name; } pages[] = {{symbol::Video, L"Capture"}, {symbol::Pictures, L"Gallery"}, {symbol::Screen, L"In-game interface"}, {symbol::Card, L"NVIDIA"}, {symbol::Settings, L"Settings"}};
     for (int i = 0; i < (int)Page::Count; i++) {
-        const Rect one{r.x, r.y + 10 + kTab * i, r.w - 2 * d, kTab};
-        Touch t = touch(id("tab", i), one);
+        if (i == (int)Page::Nvidia && !data_.nvidia.there) continue;
+        const Rect one{r.x, at(place(i)), r.w - 2 * d, kTab};
+        const uint32_t key = id("tab", i);
+        Touch t = touch(key, one);
         const bool on = (int)page_ == i;
-        if (on) c_->icon(pages[i].sign, one.cx() + d, one.cy() + d, 30, black(0.8f));
-        c_->icon(pages[i].sign, one.cx(), one.cy(), 30, on ? gray(0xFF) : mix(gray(0x68), gray(0xBD), t.glow));
+        const float lit = ease(key + 1, on ? 1.f : 0.f, 20);
+        if (t.press) c_->turn(one.cx(), one.cy(), 1 - 0.16f * t.press);
+        if (lit > 0) c_->icon(pages[i].sign, one.cx() + d, one.cy() + d, 30, black(0.8f * lit));
+        c_->icon(pages[i].sign, one.cx(), one.cy(), 30, mix(mix(gray(0x68), gray(0xBD), t.glow), gray(0xFF), lit));
+        if (t.press) c_->straight();
         hint(one, pages[i].name);
         if (!t.clicked || on) continue;
         page_ = (Page)i;
@@ -299,37 +327,59 @@ void Panel::statistics() {
     hint(r, L"Drag to move");
 }
 
-// The small box that a gear has opened.
+// The small box that a gear has opened. It comes out of the gear, and goes back into it.
 void Panel::more() {
-    if (!box_.id) return;
-    const uint32_t key = box_.id + 1;
-    const Rect screen{0, 0, w_, h_};
-    if (!std::exchange(box_.seen, false)) return void(box_ = {});  // its gear is on another page now
-    level_ = 1;
-    clip_ = screen;
-    const float d = c_->line(), h = heights_[key];
-    Rect r{box_.at.right() + 7, box_.at.cy() - 19, box_.width, h};
-    if (r.right() > w_ - 8) r.x = box_.at.x - 7 - r.w;
-    r.y = std::clamp(r.y, 8.f, std::max(8.f, h_ - 8 - h));
-    boxRect_ = r = c_->snap(r);
-    // A click elsewhere closes it and still does what it is meant to do.
-    if (pressed_ && !open_.id && active_ != box_.id && !r.has(x_, y_)) {
-        box_ = {};
-        level_ = 0;
-        return;
+    if (box_.id && !std::exchange(box_.seen, false)) box_ = {};  // its gear is on another page now
+    clip_ = {0, 0, w_, h_};
+    auto place = [&](const Box& b) {
+        const float h = heights_[b.id + 1];
+        Rect r{b.at.right() + 7, b.at.cy() - 19, b.width, h};
+        if (r.right() > w_ - 8) r.x = b.at.x - 7 - r.w;
+        r.y = std::clamp(r.y, 8.f, std::max(8.f, h_ - 8 - h));
+        return c_->snap(r);
+    };
+    float& out = values_[id("box.gone")];
+    if (box_.id) {
+        boxRect_ = place(box_);
+        // A click elsewhere closes it and still does what it is meant to do.
+        if (pressed_ && !open_.id && active_ != box_.id && !boxRect_.has(x_, y_)) box_ = {};
     }
-    c_->veil(fade(id("box"), true));
+    if (gone_.id && gone_.id != box_.id) {
+        out = std::max(0.f, out - dt_ / 0.11f);
+        if (out > 0) {
+            const bool passive = std::exchange(passive_, true);
+            const Rect r = place(gone_);
+            boxRows(r, gone_.rows, out, r.x > gone_.at.x);
+            passive_ = passive;
+            wait_ = 0;
+        }
+        if (out <= 0) gone_ = {};
+    }
+    if (!box_.id) return;
+    // Its rows are told anew with every picture. The latest are kept for its way out.
+    gone_ = std::move(box_);
+    box_ = {gone_.id, gone_.at, gone_.width};
+    const float in = out = fade(id("box"), true);
+    boxRows(boxRect_, gone_.rows, in, boxRect_.x > gone_.at.x);
+    float& height = heights_[gone_.id + 1];
+    const float needed = top_ + 6 - boxRect_.y;
+    if (std::fabs(height - needed) > 0.5f) again_ = true;
+    height = needed;
+}
+
+void Panel::boxRows(Rect r, const Rows& rows, float part, bool left) {
+    const float d = c_->line(), away = (left ? -10.f : 10.f) * (1 - part) * (1 - part);
+    level_ = 1;
+    c_->shift(away, 0);
+    c_->veil(part);
     c_->fill(r, gray(0x09));
     c_->fill(r.inset(d, d), kRim);
     c_->fill(r.inset(2 * d, 2 * d), gray(0x1C));
     content_ = r;
     top_ = r.y + 6;
-    const Rows rows = std::move(box_.rows);
     rows();
     c_->unveil();
-    const float needed = top_ + 6 - r.y;
-    if (std::fabs(h - needed) > 0.5f) again_ = true;
-    heights_[key] = needed;
+    c_->shift(-away, 0);
     level_ = 0;
 }
 
@@ -388,7 +438,7 @@ float Panel::row(const std::wstring& label, bool enabled, float height) {
 void Panel::gear(const char* name, float width, Rows rows) {
     const uint32_t key = id(name);
     const Rect r{content_.right() - 30, row_.cy() - 10, 20, 20};
-    if (sign(key, r, symbol::Settings, 12, box_.id == key)) {
+    if (sign(key, r, symbol::Settings, 12, box_.id == key, true, 90 * ease(key + 5, box_.id == key ? 1.f : 0.f, 14))) {
         const bool open = box_.id == key;
         box_ = {};
         if (!open) box_.id = key, values_[id("box")] = 0;
@@ -423,6 +473,12 @@ void Panel::rowDrop(const char* name, const std::wstring& label, const Names& la
     if (selected != before && selected < (int)values.size()) value = values[selected];
 }
 
+// The same for what other programs set, too.
+void Panel::rowPick(const char* name, const std::wstring& label, Names labels, std::vector<int> values, int& value, bool enabled) {
+    if (std::ranges::find(values, value) == values.end()) labels.push_back(L"Custom"), values.push_back(value);
+    rowDrop(name, label, labels, values, value, enabled);
+}
+
 void Panel::rowCorner(const char* name, int& value, bool enabled) { rowDrop(name, L"Position", {L"Top left", L"Top right", L"Bottom left", L"Bottom right"}, {0, 1, 2, 3}, value, enabled); }
 
 void Panel::rowSlider(const char* name, const std::wstring& label, int& value, int low, int high, int step, const Format& text, bool enabled) {
@@ -438,6 +494,12 @@ void Panel::rowButton(uint32_t key, const std::wstring& label, int hotkey, bool 
     top_ += 32;
 }
 
+bool Panel::rowAction(const char* name, const std::wstring& label, bool enabled) {
+    row_ = {control(0).x, top_ + 1, control(0).w, 22};
+    top_ += 28;
+    return button(id(name), row_, label, {}, enabled);
+}
+
 // Click it, press the new keys.
 void Panel::rowKey(int i, const std::wstring& label) {
     const bool grabbed = grabbing_ == i, taken = data_.taken[i] && !grabbed, clear = i != kPanelKey && s_.hotkeys[i].key && !grabbed;
@@ -447,13 +509,19 @@ void Panel::rowKey(int i, const std::wstring& label) {
     Touch out;
     if (clear) out = touch(id("clear", i), cross);
     Touch t = touch(id("key", i), r, !out.hover);
-    const float d = c_->line();
+    const float d = c_->line(), in = std::clamp(t.press, 0.f, 1.f);
     c_->fill(r, kDark);
-    c_->fill(r.inset(d, d), grabbed ? accent_.with(0.7f) : taken ? kRed.with(0.7f) : kRim);
-    c_->fill(r.inset(2 * d, 2 * d), gray(0x19 + int(8 * t.glow)));
+    if (grabbed) wait_ = std::min(wait_, 1 / 40.0);  // it breathes while it waits
+    const float breath = grabbed ? 0.55f + 0.4f * std::sin(float(time_ % (1200 * kMs)) / (1200 * kMs) * 6.2832f) : 0;
+    c_->fill(r.inset(d, d), grabbed ? accent_.with(breath) : mix(taken ? kRed.with(0.7f) : kRim, accent_, 0.8f * in));
+    c_->fill(r.inset(2 * d, 2 * d), gray(0x19 + int(8 * t.glow - 8 * in)));
     const std::wstring text = !grabbed ? keyName(s_.hotkeys[i]) : grabHint_.empty() ? L"Press keys…" : grabHint_;
     c_->text(text, {r.x + 8, r.y, r.w - (clear ? 26 : 12), r.h - 1}, kPlain, grabbed ? accent_ : taken ? shade(kRed, 24) : gray(s_.hotkeys[i].key ? 0xB5 : 0x66));
-    if (clear) c_->icon(symbol::Close, cross.cx(), cross.cy(), 7.5f, mix(gray(0x5A), gray(0xDC), out.glow));
+    if (clear) {
+        if (out.press) c_->turn(cross.cx(), cross.cy(), 1 - 0.25f * out.press);
+        c_->icon(symbol::Close, cross.cx(), cross.cy(), 7.5f, mix(gray(0x5A), gray(0xDC), out.glow));
+        if (out.press) c_->straight();
+    }
     if (out.clicked) s_.hotkeys[i] = {};
     else if (t.clicked) later([this, next = grabbed ? -1 : i] { grab(next); });
     if (!taken) return;
@@ -475,9 +543,11 @@ void Panel::rowColor(const char* name, const std::wstring& label, int& value) {
         box_ = {};
         if (!open) box_.id = key, values_[id("box")] = 0;
     }
+    if (t.press) c_->turn(r.cx(), r.cy(), 1 - 0.12f * t.press);
     if (t.glow > 0 || box_.id == key) c_->edge(r.inset(-2 * d, -2 * d), gray(0xCD, box_.id == key ? 1 : 0.6f * t.glow));
     c_->fill(r, kDark);
     c_->fill(r.inset(d, d), shade(rgb(value), 17), shade(rgb(value), -17));
+    if (t.press) c_->straight();
     if (box_.id != key || passive_) return;
     box_.at = r;
     box_.width = 196;
@@ -550,9 +620,6 @@ void Panel::capture(Rect r) {
         rowButton(id("record"), e.recording ? L"Stop" : L"Record", kRecordKey, true, [this] { host_.record(); });
         if (e.recording) hint(sizeText(e.recordingBytes));
         rowButton(id("save"), L"Save replay", kSaveKey, e.replaySeconds >= 0.3, [this] { host_.saveReplay(); });
-        rowButton(id("shot"), L"Screenshot", kShotKey, true, [this] { host_.screenshot(); });
-        rowButton(id("snip"), L"Snip", kSnipKey, true, [this] { host_.snip(); });
-        hint(L"Cuts out a part of the screen");
         groupEnd();
     });
     latest({r.x + left + kGap, r.y, r.w - left - kGap, r.h});
@@ -573,7 +640,7 @@ void Panel::microphone() {
     // The scale is in decibels, the way loudness is heard.
     const float loud = data_.microphoneLevel > 0 ? std::clamp(1 + std::log10(data_.microphoneLevel) / 2.7f, 0.f, 1.f) : 0, level = ease(id("mic.level"), s_.microphone ? loud : 0, 14);
     meter(control(row(L"Level", s_.microphone), 7), level, {}, level > 0.97f ? kRed : accent_);
-    listening_ = s_.microphone;
+    if (!passive_) listening_ = s_.microphone;
     if (listening_) wait_ = std::min(wait_, 1 / 40.0);
     rowTick("mic.mono", L"Both ears", s_.microphoneMono, s_.microphone);
     hint(L"For a microphone that is heard on one side only");
@@ -607,6 +674,7 @@ bool Panel::thumbnail(uint32_t key, const ClipFile& f, Rect r, bool tools) {
     if (tools) a = touch(key + 1, folder), b = touch(key + 2, bin);
     Touch t = touch(key, r, !a.hover && !b.hover);
     const float on = fade(key + 3, t.hover || a.hover || b.hover);
+    if (t.press) c_->turn(image.cx(), image.cy(), 1 - 0.04f * t.press);
     c_->fill(image, kDark);
     if (auto bitmap = host_.preview(f)) c_->image(bitmap, image.inset(d, d));
     else {
@@ -621,6 +689,7 @@ bool Panel::thumbnail(uint32_t key, const ClipFile& f, Rect r, bool tools) {
         c_->fill(tag, gray(0x0C, 0.85f));
         c_->text(badge, {tag.x, tag.y, tag.w, tag.h - 1}, kTiny, gray(0xDC), Align::Center);
     }
+    if (t.press) c_->straight();
     const std::wstring date = shortDate(f.time);
     const float need = c_->measure(date, kSmall) + 6;
     c_->text(date, {r.x, image.bottom() + 3, r.w - 1, 16}, kSmall, gray(0x78), Align::Right);
@@ -628,12 +697,13 @@ bool Panel::thumbnail(uint32_t key, const ClipFile& f, Rect r, bool tools) {
     if (tools) {
         const bool sure = sure_ == f.path;
         if (sure && !b.hover) sure_.clear();
-        if (on > 0) {
-            c_->fill(folder, gray(0x0C, 0.85f * on));
-            c_->fill(bin, gray(0x0C, 0.85f * on));
-            c_->icon(symbol::Open, folder.cx(), folder.cy(), 12, mix(gray(0x98), gray(0xFF), a.glow).with(on));
-            c_->icon(symbol::Bin, bin.cx(), bin.cy(), 12, (sure ? shade(kRed, 24) : mix(gray(0x98), gray(0xFF), b.glow)).with(on));
-        }
+        if (on > 0)
+            for (auto [where, one, sign, color] : {std::tuple{folder, &a, symbol::Open, mix(gray(0x98), gray(0xFF), a.glow)}, {bin, &b, symbol::Bin, sure ? shade(kRed, 24) : mix(gray(0x98), gray(0xFF), b.glow)}}) {
+                if (one->press) c_->turn(where.cx(), where.cy(), 1 - 0.18f * one->press);
+                c_->fill(where, gray(0x0C, 0.85f * on));
+                c_->icon(sign, where.cx(), where.cy(), 12, color.with(on));
+                if (one->press) c_->straight();
+            }
         hint(folder, L"Show in folder");
         hint(bin, sure ? L"Click again to delete" : L"Delete", sure);
         if (a.clicked) later([this, f] { host_.reveal(f); });
@@ -752,10 +822,13 @@ void Panel::draw(const Ways& two, float opacity) {
     for (int i = 0; i < 2; i++) {
         const Way& one = two[i];
         if (!one.to) continue;
+        const float in = std::clamp(one.touch.press, 0.f, 1.f);
         c_->fill(one.r, kDark);
-        c_->fill(one.r.inset(d, d), kRim);
-        c_->fill(one.r.inset(2 * d, 2 * d), gray(0x17 + (one.touch.held ? -4 : int(10 * one.touch.glow))));
+        c_->fill(one.r.inset(d, d), mix(kRim, accent_, 0.8f * in));
+        c_->fill(one.r.inset(2 * d, 2 * d), gray(0x17 + int(10 * one.touch.glow - 12 * in)));
+        if (one.touch.press) c_->turn(one.r.cx(), one.r.cy(), 1 - 0.22f * one.touch.press);
         c_->icon(i ? symbol::Right : symbol::Left, one.r.cx(), one.r.cy(), std::min(17.f, one.r.w * 0.45f), mix(gray(0xA0), gray(0xFF), one.touch.glow));
+        if (one.touch.press) c_->straight();
         hint(one.r, dateText(one.to->time) + (i ? L"\nPage Down" : L"\nPage Up"));
         if (one.touch.clicked) later([this, i] { go(i ? 1 : -1); });
     }
@@ -817,7 +890,9 @@ void Panel::clip(Rect in) {
     Touch t = touch(id("clip.bin"), bin);
     const bool sure = sure_ == viewed_.path && !viewed_.path.empty();
     if (sure && !t.hover && !passive_) sure_.clear();
+    if (t.press) c_->turn(bin.cx(), bin.cy(), 1 - 0.22f * t.press);
     c_->icon(symbol::Bin, bin.cx(), bin.cy(), 13, sure ? shade(kRed, 24) : mix(gray(0x77), gray(0xDC), t.glow));
+    if (t.press) c_->straight();
     hint(bin, sure ? L"Click again to delete" : L"Delete", sure);
     if (t.clicked && sure) later([this, f = viewed_] { leave(); host_.remove(f); });
     else if (t.clicked) sure_ = viewed_.path, sureUntil_ = time_ + 4 * kSecond;
@@ -864,9 +939,12 @@ void Panel::screen(uint32_t key, Rect r, Rect active, bool free) {
     if (wheel_ && reachable() && active.has(x_, y_)) s_.clipVolume = std::clamp(s_.clipVolume + int(wheel_ * 5), 0, 100), s_.clipMuted = false;
     const float still = ease(id("clip.still"), c.state == ClipPlayer::Status::Open && !c.playing && active_ != id("clip.time") ? 1.f : 0.f, 20);
     if (still <= 0) return;
+    // It grows out of the middle, and flies apart when the clip goes on.
     const Rect badge = c_->snap(Rect{r.cx() - 23, r.cy() - 23, 46, 46});
+    if (still < 1) c_->turn(badge.cx(), badge.cy(), c.playing ? 1.35f - 0.35f * still : 0.7f + 0.3f * still);
     c_->fill(badge, gray(0x0C, 0.72f * still));
     c_->icon(symbol::Play, badge.cx() + 1, badge.cy(), 20, gray(0xF0).with(still));
+    if (still < 1) c_->straight();
 }
 
 // Everything that a clip needs, in one line.
@@ -891,7 +969,7 @@ void Panel::transport(Rect r) {
         Touch t = touch(key, lane.inset(-4, 0));
         const int volume = s_.clipMuted ? 0 : s_.clipVolume;
         if (active_ == key && !passive_) s_.clipVolume = (int)std::lround(std::clamp((x_ - lane.x) / lane.w, 0.f, 1.f) * 100), s_.clipMuted = false;
-        meter({lane.x, lane.cy() - 3, lane.w, 7}, volume / 100.f, {}, shade(accent_, int(10 * t.glow)));
+        meter({lane.x, lane.cy() - 3, lane.w, 7}, passive_ ? volume / 100.f : glide(key + 11, volume / 100.f, active_ == key && !pressed_), {}, shade(accent_, int(10 * t.glow)));
         if (sign(id("clip.mute"), last(22), !volume ? symbol::Mute : wchar_t(symbol::Loud + (volume >= 34) + (volume >= 67)), 13)) s_.clipMuted = !s_.clipMuted;
     }
     const std::wstring length = lengthText(c.length / kMs);
@@ -908,7 +986,7 @@ void Panel::transport(Rect r) {
     if (dragging && released_) host_.seek(under, false), sought_ = -1;
     else if (dragging && under != sought_) host_.seek(sought_ = under, true);
     const Ticks at = dragging ? under : c.position;
-    const float part = c.length ? float(double(at) / c.length) : 0;
+    const float now = c.length ? float(double(at) / c.length) : 0, part = passive_ ? now : glide(key + 11, now, dragging && !pressed_);
     meter(lane, part, {}, shade(accent_, int(10 * std::max(t.glow, dragging ? 1.f : 0.f))));
     const float head = c_->snap(std::clamp(lane.x + lane.w * part, lane.x + d, lane.right() - 2 * d));
     c_->fill({head - d, lane.y - 2 * d, 3 * d, lane.h + 4 * d}, kDark);
@@ -962,11 +1040,8 @@ void Panel::overlay(Rect r) {
         group(L"Statistics");
         int spot = -1;
         for (int i = 0; i < 6; i++) if (s_.statsX == i % 3 * 5000 && s_.statsY == i / 3 * 10000) spot = i;
-        Names places{L"Top left", L"Top", L"Top right", L"Bottom left", L"Bottom", L"Bottom right"};
-        std::vector<int> values{0, 1, 2, 3, 4, 5};
-        if (spot < 0) places.push_back(L"Custom"), values.push_back(-1);
         const int before = spot;
-        rowDrop("stats.corner", L"Position", places, values, spot);
+        rowPick("stats.corner", L"Position", {L"Top left", L"Top", L"Top right", L"Bottom left", L"Bottom", L"Bottom right"}, {0, 1, 2, 3, 4, 5}, spot);
         if (spot != before && spot >= 0) s_.statsX = spot % 3 * 5000, s_.statsY = spot / 3 * 10000;
         hint(L"While the statistics are shown, they can be dragged with the mouse");
         rowDrop("stats.layout", L"Layout", {L"Vertical", L"Horizontal", L"Line", L"Bar"}, {Settings::Vertical, Settings::Horizontal, Settings::Line, Settings::Bar}, s_.statsLayout);
@@ -1016,10 +1091,8 @@ void Panel::overlay(Rect r) {
         rowTick("frames", L"FPS", s_.frames, "frames.parts", {{L"1% low", &s_.lows}, {L"0.1% low", &s_.lows01}, {L"Frame time", &s_.frameTime}});
         if (!data_.counting) {
             // Without the permission NVIDIA's service does the counting, if it is there, and it has something new only once a second.
-            row_ = {control(0).x, top_ + 1, control(0).w, 22};
-            if (button(id("counting"), row_, data_.view ? L"Faster FPS" : L"Allow in games")) later([this] { host_.allowCounting(); });
+            if (rowAction("counting", data_.view ? L"Faster FPS" : L"Allow in games")) later([this] { host_.allowCounting(); });
             hint(data_.view ? L"FPS at once instead of 2 s later.\nAsks for administrator rights once" : L"Asks for administrator rights once");
-            top_ += 28;
         }
         rowTick("card", L"GPU", s_.card, "card.parts",
                 {{L"Load", &s_.gpu}, {L"Temperature", &s_.gpuTemperature}, {L"Clock", &s_.gpuClock}, {L"Power", &s_.gpuPower}, {L"Voltage", &s_.gpuVoltage, data_.view, view}, {L"Fan", &s_.gpuFan}, {L"Memory", &s_.vram}});
@@ -1030,54 +1103,184 @@ void Panel::overlay(Rect r) {
     });
 }
 
+// ---------------------------------------------------------------- pages with chapters
+
+// Returns the chapter that is open now.
+int Panel::book(const char* name, const char* list, Rect r, const std::vector<Chapter>& chapters, int open, const std::function<void(int)>& rows) {
+    const float left = 148, height = 34;
+    const Rect in = box({r.x, r.y, left, r.h}, {});
+    c_->fill({in.x, in.y + 9 + height * ease(id(list, 1000), (float)open, 22), in.w, height}, gray(0x1D));
+    for (int i = 0; i < (int)chapters.size(); i++) {
+        if (!line(id(list, i), {in.x, in.y + 9 + i * height, in.w, height}, chapters[i].name, open == i, chapters[i].sign)) continue;
+        open = i;
+        if (grabbing_ >= 0) grab(-1);
+    }
+    const Rect page{r.x + left + kGap, r.y, r.w - left - kGap, r.h}, view{page.x - 4, page.y - 12, page.w + 22, page.h + 16};
+    slide(id(name), open, view, true, 0.19f, [&](int chapter) {
+        column(id(name, chapter), page, [&] {
+            group(chapters[chapter].name);
+            rows(chapter);
+            groupEnd();
+        });
+    });
+    return open;
+}
+
+// ---------------------------------------------------------------- NVIDIA
+
+// What its own control panel offers and people do change. The rest of that is for single programs or for rare cases.
+void Panel::nvidia(Rect r) {
+    static const std::vector<Chapter> chapters{{L"Display", symbol::Screen}, {L"Color", symbol::Palette}, {L"3D", symbol::Cube}};
+    watching_ = !passive_;
+    card_ = (Card)book("nvidia", "nv.page", r, chapters, (int)card_, [this](int card) {
+        if (!data_.nvidia.known) return;  // it takes a moment to ask the driver
+        if (card == (int)Card::Display) display();
+        else if (card == (int)Card::Color) colors();
+        else games();
+    });
+}
+
+void Panel::display() {
+    const NvidiaState& nv = data_.nvidia;
+    ScreenMode& mode = n_.mode;
+    const bool calm = !nv.busy && !nv.trial;
+    // A resolution that the monitor cannot show would leave the user in the dark, so it goes by itself.
+    if (nv.trial) {
+        const Rect both = control(row(textf(L"Back in %d s", nv.trial)), 22);
+        const float half = (both.w - 6) / 2;
+        if (button(id("nv.keep"), {both.x, both.y, half, both.h}, L"Keep")) later([this] { host_.keepMode(true); });
+        if (button(id("nv.undo"), {both.right() - half, both.y, half, both.h}, L"Undo")) later([this] { host_.keepMode(false); });
+        top_ += 4;
+    }
+
+    std::vector<ScreenMode> sizes;  // each with its highest rate
+    Names names, rates;
+    int size = -1;
+    for (auto& one : *nv.modes) {
+        if (!sizes.empty() && one.width == sizes.back().width && one.height == sizes.back().height) continue;
+        if (one.width == mode.width && one.height == mode.height) size = (int)sizes.size();
+        sizes.push_back(one);
+        names.push_back(textf(L"%d × %d", one.width, one.height));
+    }
+    const int before = size;
+    drop(id("nv.size"), control(row(L"Resolution", !nv.busy)), names, size, !nv.busy);
+    if (size != before) {
+        // The rate stays if the new size has it, too.
+        const auto same = std::ranges::find(*nv.modes, ScreenMode{sizes[size].width, sizes[size].height, mode.hertz});
+        mode = same == nv.modes->end() ? sizes[size] : *same;
+    }
+    std::vector<int> hertz;
+    for (auto& one : *nv.modes) if (one.width == mode.width && one.height == mode.height) rates.push_back(textf(L"%d Hz", one.hertz)), hertz.push_back(one.hertz);
+    rowDrop("nv.rate", L"Refresh rate", rates, hertz, mode.hertz, !nv.busy);
+
+    rowPick("nv.scaling", L"Scaling", {L"Aspect ratio", L"Full screen", L"None", L"Integer"}, {0, 1, 2, 3}, n_.scaling, calm && nv.canScale);
+    hint(L"How a lower resolution fills the screen");
+    gear("nv.scaling.more", 236, [this, able = calm && nv.canScale] {
+        rowDrop("nv.scaler", L"Done by", {L"Monitor", L"GPU"}, {0, 1}, n_.scaler, able && n_.scaling >= 0 && n_.scaling < 3);
+    });
+    rowDrop("nv.gsync", L"G-SYNC", {L"Off", L"Full screen", L"Windowed too"}, {0, 1, 2}, n_.gsync, calm && nv.canSync);
+    hint(nv.canSync ? L"The screen goes dark for some seconds" : L"The monitor does not offer it.\nMany have a switch for it in their own menu");
+}
+
+void Panel::colors() {
+    const NvidiaState& nv = data_.nvidia;
+    NvidiaColors& c = n_.colors;
+    const Format level = [](int v) { return percent((int)std::lround((v - 80) * 2.5)); };
+    rowSlider("nv.brightness", L"Brightness", c.brightness, 80, 120, 1, level, nv.canColor);
+    rowSlider("nv.contrast", L"Contrast", c.contrast, 80, 120, 1, level, nv.canColor);
+    rowSlider("nv.gamma", L"Gamma", c.gamma, 30, 280, 5, [](int v) { return textf(L"%.2f", v / 100.0); }, nv.canColor);
+    rowSlider("nv.vibrance", L"Vibrance", c.vibrance, 0, 100, 1, percent, nv.canVibrance);
+    rowSlider("nv.hue", L"Hue", c.hue, 0, 359, 1, [](int v) { return textf(L"%d°", v); }, nv.canVibrance);
+    top_ += 6;
+    if (rowAction("nv.color.reset", L"Reset", !(c == NvidiaColors{}))) c = {};
+    hint(L"As NVIDIA delivers it");
+}
+
+void Panel::games() {
+    NvidiaGames& g = n_.games;
+    auto about = [&](const std::wstring& text) { hint((text.empty() ? text : text + L".\n") + L"Games notice it when they start"); };
+    rowPick("nv.latency", L"Low latency", {L"Off", L"On", L"Ultra"}, {0, 1, 2}, g.latency);
+    about(L"Games with Reflex do this by themselves");
+    // NVIDIA's panel offers nothing below 20, and in the background nothing below 5. One less stands for no limit.
+    auto fps = [this](const char* name, Rect r, int& value, int least, int most) {
+        int shown = std::max(least - 1, value);
+        const int before = shown;
+        slider(id(name), r, shown, least - 1, std::max(most, value), -1, [least](int v) { return v < least ? std::wstring(L"Off") : std::to_wstring(v); });
+        if (shown != before) value = shown < least ? 0 : shown;
+    };
+    Rect lane = control(row(L"Max FPS"), 7);
+    lane.w -= 12;  // its plus sign would lie under the gear
+    fps("nv.limit", lane, g.limit, 20, std::max(240, 2 * n_.mode.hertz));
+    about({});
+    gear("nv.limit.more", 250, [this, fps] {
+        fps("nv.quiet", control(row(L"Background"), 7), n_.games.quietLimit, 5, 60);
+        hint(L"FPS of a game that is not in front");
+    });
+    rowPick("nv.sync", L"V-Sync", {L"Game decides", L"Off", L"On", L"Adaptive", L"Fast"}, {0, 1, 2, 3, 4}, g.sync);
+    about({});
+    gear("nv.sync.more", 236, [this] {
+        rowTick("nv.triple", L"Triple buffering", n_.games.triple);
+        hint(L"For games with OpenGL");
+    });
+    rowPick("nv.power", L"Power", {L"Normal", L"Maximum"}, {5, 1}, g.power);
+    about(L"Maximum keeps the clock high");
+    gear("nv.power.more", 236, [this] {
+        rowPick("nv.threads", L"Threads", {L"Auto", L"On", L"Off"}, {0, 1, 2}, n_.games.threads);
+        hint(L"Whether the driver spreads its work over several");
+    });
+    rowPick("nv.textures", L"Textures", {L"High quality", L"Quality", L"Performance", L"High performance"}, {-10, 0, 10, 20}, g.textures);
+    about({});
+    gear("nv.textures.more", 250, [this] {
+        rowPick("nv.filter", L"Anisotropic", {L"Game decides", L"2x", L"4x", L"8x", L"16x"}, {0, 2, 4, 8, 16}, n_.games.anisotropy);
+        rowTick("nv.fxaa", L"FXAA", n_.games.fxaa);
+    });
+    rowPick("nv.cache", L"Shader cache", {L"Off", L"1 GB", L"5 GB", L"10 GB", L"Default", L"100 GB", L"Unlimited"}, {0, 0x400, 0x1400, 0x2800, 0x4000, 0x19000, -1}, g.cache);
+    hint(L"On the system drive. A larger one makes games stutter less");
+    top_ += 6;
+    if (rowAction("nv.games.reset", L"Reset", !(g == NvidiaGames{}))) g = {};
+    hint(L"As NVIDIA delivers it");
+}
+
 // ---------------------------------------------------------------- settings
 
 void Panel::settings(Rect r) {
-    static const struct { const wchar_t* name; wchar_t sign; } names[(int)Tab::Count] = {{L"Video", symbol::Video}, {L"Keys", symbol::Keyboard}, {L"Files", symbol::Folder}, {L"Menu", symbol::Palette}};
-    const float left = 148, height = 34;
-    const Rect in = box({r.x, r.y, left, r.h}, {});
-    for (int i = 0; i < (int)Tab::Count; i++) {
-        if (!line(id("page", i), {in.x, in.y + 9 + i * height, in.w, height}, names[i].name, (int)tab_ == i, names[i].sign)) continue;
-        tab_ = (Tab)i;
-        if (grabbing_ >= 0) grab(-1);
-    }
-    c_->text(L"1.7.2", {in.x, in.bottom() - 22, in.w, 14}, kTiny, gray(0x50), Align::Center);
-    const Rect page{r.x + left + kGap, r.y, r.w - left - kGap, r.h}, view{page.x - 4, page.y - 12, page.w + 22, page.h + 16};
-    slide(id("settings"), (int)tab_, view, true, 0.19f, [&](int tab) {
-        column(id("settings", tab), page, [&] {
-            group(names[tab].name);
-            if (tab == (int)Tab::Video) video();
-            else if (tab == (int)Tab::Keys) keys();
-            else if (tab == (int)Tab::Files) files();
-            else menu();
-            groupEnd();
-        });
+    static const std::vector<Chapter> chapters{{L"Video", symbol::Video}, {L"Keys", symbol::Keyboard}, {L"Files", symbol::Folder}, {L"Menu", symbol::Palette}};
+    tab_ = (Tab)book("settings", "page", r, chapters, (int)tab_, [this](int tab) {
+        if (tab == (int)Tab::Video) video();
+        else if (tab == (int)Tab::Keys) keys();
+        else if (tab == (int)Tab::Files) files();
+        else menu();
     });
 }
 
 void Panel::video() {
-    Rect lane = control(row(L"Bit rate"), 7);
-    lane.w -= 12;  // its plus sign would lie under the gear
+    const VideoShape now = shape();
     const int rate = megabits();
     int wanted = rate;
-    slider(id("megabits"), lane, wanted, 5, 200, -5, [](int v) { return textf(L"%d Mbit/s", v); });
+    rowSlider("megabits", L"Bit rate", wanted, 5, std::max(now.height > 1440 ? 400 : 200, rate), -5, [](int v) { return textf(L"%d Mbit/s", v); });
     if (wanted != rate) s_.megabits = wanted;
-    hint((s_.rateMode ? L"Up to " : L"") + sizeText(uint64_t(megabits()) * 1'000'000 / 8 * 60) + L" a minute");
-    gear("rate.more", 236, [this] {
-        rowDrop("rate.mode", L"Bit rate", {L"Constant", L"Variable"}, {0, 1}, s_.rateMode);
-        hint(L"Variable: calm scenes take less space");
-    });
-    Names sizes{textf(L"Native (%dp)", data_.screenHeight)};
-    std::vector<int> heights{0};
-    for (int h : {1440, 1080, 720}) if (h < data_.screenHeight || h == s_.height) sizes.push_back(textf(L"%dp", h)), heights.push_back(h);
+    hint((s_.rateMode == (int)RateMode::Variable ? L"Up to " : s_.rateMode ? L"About " : L"") + sizeText(uint64_t(megabits()) * 1'000'000 / 8 * 60) + L" a minute");
+    rowDrop("rate.mode", L"Rate control", {L"CBR", L"ABR", L"VBR"}, {(int)RateMode::Constant, (int)RateMode::Average, (int)RateMode::Variable}, s_.rateMode);
+    hint(L"CBR: always the same.\nABR: the same on average, fast scenes get more of it.\nVBR: calm scenes take less space");
+    // The monitor's own size stands where it belongs among the others.
+    Names sizes;
+    std::vector<int> heights;
+    auto called = [](int h) { return h == 4320 ? std::wstring(L"8K") : h == 2160 ? std::wstring(L"4K") : textf(L"%dp", h); };
+    bool native = false;
+    for (int h : {4320, 2160, 1440, 1080, 720, 0}) {
+        if (!native && data_.screenHeight >= h) native = true, sizes.push_back(L"Native (" + called(data_.screenHeight) + L")"), heights.push_back(0);
+        if (h && (h != data_.screenHeight || s_.height == h)) sizes.push_back(called(h)), heights.push_back(h);
+    }
     rowDrop("height", L"Resolution", sizes, heights, s_.height);
-    rowDrop("fps", L"FPS", {L"30", L"60", L"90", L"120", L"144", textf(L"Native (%.0f)", data_.refresh)}, {30, 60, 90, 120, 144, 0}, s_.fps);
+    if (now.height + 1 < s_.height) hint(textf(L"This codec ends at %d × %d", now.width, now.height));
+    else if (now.height > data_.screenHeight) hint(L"Enlarged. YouTube gives such a video more quality");
+    fps("fps", L"FPS");
     static const wchar_t* codecs[] = {L"H.264", L"HEVC", L"AV1"};
     Names formats;
     std::vector<int> known;
     for (int i = 0; i < 3; i++) if (data_.codecs[i] || i == s_.codec) formats.push_back(codecs[i]), known.push_back(i);
     rowDrop("codec", L"Codec", formats, known, s_.codec);
-    hint(L"H.264 plays everywhere. HEVC and AV1 make smaller files, AV1 costs a little FPS.");
+    hint(L"H.264 plays everywhere, but ends at 4K. HEVC and AV1 make smaller files, AV1 costs a little FPS.");
     if (data_.monitors > 1) {
         Names labels{L"In use"};
         std::vector<int> values{0};
@@ -1085,6 +1288,19 @@ void Panel::video() {
         rowDrop("monitor", L"Monitor", labels, values, s_.monitor);
     }
     rowTick("pointer", L"Mouse pointer", s_.pointer);
+    rowTick("sharp", L"Sharp colors", s_.sharpColors);
+    hint(L"Keeps thin red and blue lines crisp");
+}
+
+// Any number that the monitor and the encoder can keep up with.
+void Panel::fps(const char* name, const std::wstring& label) {
+    const VideoShape now = shape();
+    const int screen = (int)std::lround(data_.refresh), card = (int)mostPictures((Codec)s_.codec, now.width, now.height);
+    int value = (int)std::lround(now.fps);
+    const int before = value;
+    number(id(name), control(row(label)), value, kLeastFps, std::max(kLeastFps, std::min(screen, card)));
+    if (value != before) s_.fps = fpsOf(value, data_.refresh);
+    hint(card < screen ? textf(L"Up to %d in this size with this codec", card) : textf(L"Up to %d, more the monitor does not show", screen));
 }
 
 void Panel::keys() {
@@ -1101,19 +1317,15 @@ void Panel::keys() {
 
 void Panel::files() {
     const Rect r = c_->snap(control(row(L"Folder")));
-    const float d = c_->line();
     Touch t = touch(id("folder.change"), r);
-    const int light = int(8 * t.glow);
-    c_->fill(r, kDark);
-    c_->fill(r.inset(d, d), gray(0x1F + light), gray(0x24 + light));
+    const int light = field(r, t, 0);
     const std::wstring path = s_.clipFolder(), shown = fitting(*c_, path, r.w - 14, kPlain);
-    c_->text(shown, {r.x + 8, r.y, r.w - 12, r.h - 1}, kPlain, gray(0x98 + 2 * light));
+    c_->text(shown, {r.x + 8, r.y, r.w - 12, r.h - 1}, kPlain, gray(0x98 + light));
     if (t.clicked) later([this] { host_.chooseFolder(); });
     if (shown != path) hint(r, path);
     const Rect open{content_.right() - 30, r.cy() - 10, 20, 20};
     if (sign(id("folder.open"), open, symbol::Open, 13)) later([this] { host_.openFolder(); });
     hint(open, L"Open the folder");
-    rowTick("folders", L"A folder for each game", s_.gameFolders);
     rowDrop("shot.format", L"Screenshots", {L"PNG", L"JPEG"}, {0, 1}, s_.shotFormat);
     const double hours = data_.freeBytes / (megabits() * 1e6 / 8 * 3600);
     c_->text(sizeText(data_.freeBytes), control(row(L"Free space")), kPlain, gray(0x98), Align::Right);

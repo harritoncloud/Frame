@@ -3,12 +3,14 @@
 #include <dwmapi.h>
 #include <exdisp.h>
 #include <lm.h>
+#include <propkey.h>
 #include <restartmanager.h>
 #include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
+#include <thumbcache.h>
 #include <thumbnailstreamcache.h>
 #include <wincodec.h>
 
@@ -299,12 +301,52 @@ bool copyPicture(HWND owner, const Picture& picture, const Bytes& png) {
     return good;
 }
 
+// Windows keeps a picture under a number that it makes of the volume, the place of the file there, the ending of its name and the time
+// of its last change. For the volume, programs take its identifier. Explorer can take the serial number instead, as seen where the
+// service "Shell Hardware Detection" is off, and then it never finds what was kept under the usual number. This is the other one,
+// or 0 if this Windows does not make its numbers in the way that is known here.
+static uint64_t numberBySerial(const std::wstring& file) {
+    Handle opened(CreateFileW(file.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
+    BY_HANDLE_FILE_INFORMATION about{};
+    wchar_t drive[MAX_PATH], volume[64];
+    GUID id;
+    WORD date = 0, time = 0;
+    FILETIME rounded{};
+    ComPtr<IShellItem2> item;
+    ULONGLONG usual = 0;
+    if (!opened || !GetFileInformationByHandle(opened.get(), &about) || !GetVolumePathNameW(file.c_str(), drive, MAX_PATH) ||
+        !GetVolumeNameForVolumeMountPointW(drive, volume, 64) || FAILED(CLSIDFromString(std::wstring(volume).substr(10, 38).c_str(), &id)) ||
+        !FileTimeToDosDateTime(&about.ftLastWriteTime, &date, &time) || !DosDateTimeToFileTime(date, time, &rounded) ||
+        FAILED(SHCreateItemFromParsingName(file.c_str(), nullptr, IID_PPV_ARGS(&item))) || FAILED(item->GetUInt64(PKEY_ThumbnailCacheId, &usual))) return 0;
+    const uint64_t place = uint64_t(about.nFileIndexHigh) << 32 | about.nFileIndexLow;
+    const uint32_t changed = uint32_t(date) << 16 | time, rest = rounded.dwLowDateTime - about.ftLastWriteTime.dwLowDateTime;
+    const wchar_t* ending = PathFindExtensionW(file.c_str());
+    auto number = [&](const void* of, size_t size) {
+        uint64_t sum = 0x95E729BA2C37FD21;
+        auto add = [&](const void* data, size_t bytes) { for (auto p = (const uint8_t*)data; bytes--; p++) sum ^= sum * 0x820 + *p + (sum >> 2); };
+        add(of, size);
+        add(&place, sizeof place);
+        add(ending, wcslen(ending) * sizeof *ending);
+        add(&changed, sizeof changed);
+        if (rest) add(&rest, sizeof rest);
+        return sum;
+    };
+    return number(&id, sizeof id) == usual ? number(&about.dwVolumeSerialNumber, sizeof about.dwVolumeSerialNumber) : 0;
+}
+
 bool hasPreview(const std::wstring& file) {
     ComPtr<IShellItemImageFactory> item;
     HBITMAP bitmap = nullptr;
     if (FAILED(SHCreateItemFromParsingName(file.c_str(), nullptr, IID_PPV_ARGS(&item))) || FAILED(item->GetImage({256, 256}, SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY, &bitmap))) return false;
     DeleteObject(bitmap);
-    return true;
+    const uint64_t other = numberBySerial(file);
+    if (!other) return true;
+    ComPtr<IThumbnailCache> store;
+    ComPtr<ISharedBitmap> kept;
+    WTS_CACHEFLAGS quality{};
+    WTS_THUMBNAILID id{};
+    memcpy(id.rgbKey, &other, sizeof other);
+    return SUCCEEDED(CoCreateInstance(CLSID_LocalThumbnailCache, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&store))) && SUCCEEDED(store->GetThumbnailByID(id, 256, &kept, &quality));
 }
 
 bool givePreview(const std::wstring& file, const std::wstring& picture) {
@@ -318,8 +360,12 @@ bool givePreview(const std::wstring& file, const std::wstring& picture) {
         FAILED(images->CreateDecoderFromFilename(picture.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) ||
         FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&width, &height)) ||
         FAILED(SHCreateStreamOnFileEx(picture.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, nullptr, &data)) ||
-        FAILED(CoCreateInstance(__uuidof(ThumbnailStreamCache), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&store))) ||
-        FAILED(store->SetThumbnailStream(file.c_str(), 0, {(LONG)width, (LONG)height}, data.Get()))) return false;
+        FAILED(CoCreateInstance(__uuidof(ThumbnailStreamCache), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&store)))) return false;
+    auto keep = [&](uint64_t number) {
+        return SUCCEEDED(data->Seek({}, STREAM_SEEK_SET, nullptr)) && SUCCEEDED(store->SetThumbnailStream(file.c_str(), number, {(LONG)width, (LONG)height}, data.Get()));
+    };
+    const uint64_t other = numberBySerial(file);
+    if (!keep(0) || (other && !keep(other))) return false;  // 0 stands for the usual number
     SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, file.c_str(), nullptr);  // for the windows of Explorer that show it already
     return true;
 }

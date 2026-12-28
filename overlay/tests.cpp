@@ -3,7 +3,9 @@
 #include "canvas.h"
 #include "clip.h"
 #include "decoder.h"
+#include "desktop.h"
 #include "engine.h"
+#include "film.h"
 #include "games.h"
 #include "hud.h"
 #include "panel.h"
@@ -11,11 +13,15 @@
 #include "shell.h"
 #include "snip.h"
 #include <evntcons.h>
+#include <exdisp.h>
 #include <iterator>
 #include <mmreg.h>
 #include <ole2.h>
 #include <psapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
+#include <thumbcache.h>
+#include <thumbnailstreamcache.h>
 #include <tlhelp32.h>
 #include <winternl.h>
 
@@ -30,6 +36,26 @@ static void expect(bool good, const char* format, ...) {
     printf("\n");
     va_end(args);
     if (!good) failures++;
+}
+
+// What lies in a folder and in those of its games, by the end of the name.
+static std::vector<std::wstring> filesIn(const std::wstring& folder, const wchar_t* end) {
+    std::vector<std::wstring> list;
+    WIN32_FIND_DATAW data;
+    HANDLE search = FindFirstFileW((folder + L"\\*").c_str(), &data);
+    if (search == INVALID_HANDLE_VALUE) return list;
+    do {
+        const std::wstring name = data.cFileName;
+        if (name[0] == L'.') continue;
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) for (auto& f : filesIn(folder + L"\\" + name, end)) list.push_back(f);
+        else if (name.ends_with(end)) list.push_back(folder + L"\\" + name);
+    } while (FindNextFileW(search, &data));
+    FindClose(search);
+    return list;
+}
+// Only what a check has made itself and has emptied.
+static void removeFolders(const std::wstring& folder) {
+    for (auto name : {L"\\Some Game", L"\\Desktop", L""}) RemoveDirectoryW((folder + name).c_str());
 }
 
 // Runs a console tool without a window and returns what it prints, complaints included if asked.
@@ -109,14 +135,35 @@ static void submit(VideoEncoder& encoder, VideoEncoder::Input* picture, int64_t 
 
 // Sends one picture through the conversion into the encoder as soon as there is room.
 static VideoEncoder::Input* feed(VideoEncoder& encoder, Converter& converter, ID3D11ShaderResourceView* view, int64_t index, bool key = false,
-                                 const std::function<void(ID3D11Texture2D*)>& look = {}) {
+                                 const std::function<void(ID3D11Texture2D*)>& look = {}, bool sharp = true) {
     VideoEncoder::Input* picture;
     while (!(picture = encoder.input()) && !encoder.failed()) std::this_thread::yield();
     if (!picture) throw Failure{E_FAIL, "the encoder stopped"};
-    converter.toNv12(view, nullptr, picture->luma.Get(), picture->chroma.Get());
+    converter.toNv12(view, nullptr, picture->luma.Get(), picture->chroma.Get(), sharp);
     if (look) look(picture->texture.Get());
     submit(encoder, picture, index, key);
     return picture;
+}
+
+// Pictures through conversion, encoder and file, the way a recording takes. Tells the size of the pictures in bytes.
+static size_t film(Bench& bench, const std::wstring& path, Codec codec, int w, int h, int fps, uint32_t rate, int frames, bool sharp, const std::function<ComPtr<ID3D11ShaderResourceView>(int)>& picture) {
+    std::vector<VideoPacket> packets;
+    VideoFormat format;
+    {
+        VideoEncoder encoder(bench.device.Get(), {codec, w, h, uint32_t(fps * 1000), 1'000, rate, 4}, [&](EncodedFrame&& f) { packets.push_back({std::move(f.data), f.index, f.key, f.index * kSecond / fps}); });
+        format = encoder.format();
+        Converter converter(bench.device.Get(), w, h);
+        converter.setSource({w, h});
+        for (int i = 0; i < frames; i++) feed(encoder, converter, picture(i).Get(), i, false, {}, sharp);
+        encoder.drain();
+    }
+    Replay replay(format, {}, kSecond / fps, 60);
+    replay.resume(0);
+    size_t bytes = 0;
+    for (auto& p : packets) bytes += p.data.size(), replay.video(p);
+    DeleteFileW(path.c_str());
+    writeClip(path, replay.collect(kSecond * 100), nullptr, nullptr);
+    return bytes;
 }
 
 static std::vector<double> numbers(const std::string& text) {
@@ -163,6 +210,174 @@ static void colors() {
             }
         else worst = 999;
         expect(worst <= 4, "%s: largest colour error %d of 255", kCodecs[c], worst);
+    }
+}
+
+// How bright a point looks, 0 to 255.
+static double brightness(double r, double g, double b) {
+    auto light = [](double v) { return std::pow(v / 255, 2.2); };
+    return 255 * std::pow(0.2126 * light(r) + 0.7152 * light(g) + 0.0722 * light(b), 1 / 2.2);
+}
+
+// Frames of one and two points around messages, as games draw them, in four colours on three grounds, and a slanted line in each.
+static uint32_t thinLines(int x, int y) {
+    static const uint32_t lines[] = {0xFFE00000, 0xFF2040FF, 0xFF00C000, 0xFFE000E0}, grounds[] = {0xFF101010, 0xFF606060, 0xFFE0E0E0};
+    const int u = x % 320, v = y % 240, inset = std::min({u, v, 319 - u, 239 - v});
+    const bool frame = inset >= 12 && inset < 100 && (inset - 12) % 17 < 1 + (inset - 12) / 17 % 2, slanted = inset > 100 && std::abs(u - 150 - (v - 120) * 0.6) < 0.8;
+    return frame || slanted ? lines[x / 320] : grounds[y / 240];
+}
+
+// Colour is stored at half the size, so a red line loses its light in it. What is stored for the brightness has to make up for that.
+static void sharpColors() {
+    puts("thin coloured lines through conversion, encoder and file");
+    Bench bench;
+    const int w = 1280, h = 720;
+    auto view = bench.image(w, h, thinLines);
+    for (int c = 0; c < 3; c++) {
+        double off[2] = {}, tone[2] = {};
+        for (bool sharp : {false, true}) {
+            const std::wstring path = scratch + textf(L"\\sharp%d%d.mp4", c, (int)sharp);
+            film(bench, path, (Codec)c, w, h, 60, 20'000'000, 30, sharp, [&](int) { return view; });
+            // The last picture, with the colours spread as players do it.
+            const std::string rgb = tool(L"ffmpeg.exe", L"-v error -sseof -0.1 -i \"" + path + L"\" -frames:v 1 -vf scale=in_color_matrix=bt709:in_range=tv:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int+full_chroma_inp,format=rgb24 -f rawvideo -");
+            if (rgb.size() != size_t(w) * h * 3) {
+                expect(false, "%s: the picture comes back", kCodecs[c]);
+                break;
+            }
+            // The eye sees brightness point by point, but mixes the colour of about 5 x 5 points.
+            auto light = [](int v) { return std::pow(v / 255.0, 2.2); };
+            double sum = 0, mixed = 0;
+            int points = 0;
+            for (int y = 2; y < h - 2; y++)
+                for (int x = 2; x < w - 2; x++) {
+                    const uint32_t is = thinLines(x, y);
+                    if (is == thinLines(x - 1, y) && is == thinLines(x + 1, y) && is == thinLines(x, y - 1) && is == thinLines(x, y + 1)) continue;
+                    const uint8_t* got = (const uint8_t*)rgb.data() + (size_t(y) * w + x) * 3;
+                    const double wrong = brightness(got[0], got[1], got[2]) - brightness(is >> 16 & 255, is >> 8 & 255, is & 255);
+                    sum += wrong * wrong;
+                    points++;
+                    if (points % 7) continue;  // enough of them to know
+                    for (int k = 0; k < 3; k++) {
+                        double less = 0, more = 0;
+                        for (int v = -2; v <= 2; v++)
+                            for (int u = -2; u <= 2; u++) {
+                                less += light(thinLines(x + u, y + v) >> (16 - 8 * k) & 255) / 25;
+                                more += light(got[(v * w + u) * 3 + k]) / 25;
+                            }
+                        mixed += std::pow(255 * (std::pow(more, 1 / 2.2) - std::pow(less, 1 / 2.2)), 2) * 7 / 3;
+                    }
+                }
+            off[sharp] = std::sqrt(sum / points);
+            tone[sharp] = std::sqrt(mixed / points);
+        }
+        expect(off[1] < off[0] * 0.45 && tone[1] < tone[0] * 0.65, "%s: at the lines the brightness is off by %.1f of 255 instead of %.1f, the colour by %.1f instead of %.1f", kCodecs[c], off[1], off[0], tone[1], tone[0]);
+    }
+}
+
+// What a converter makes of a picture, as the encoder gets it: first all of the brightness, then the colours.
+struct Made {
+    int w = 0, h = 0;
+    Bytes data;
+    int luma(int x, int y) const { return data[size_t(y) * w + x]; }
+    int chroma(int x, int y, int k) const { return data[size_t(h + y) * w + 2 * x + k]; }
+};
+static Made convert(Bench& bench, Converter& converter, int w, int h, ID3D11ShaderResourceView* view, const POINT* pointer = nullptr, bool sharp = true) {
+    D3D11_TEXTURE2D_DESC desc{(UINT)w, (UINT)h, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    ComPtr<ID3D11Texture2D> picture, copy;
+    ComPtr<ID3D11RenderTargetView> luma, chroma;
+    check(bench.device->CreateTexture2D(&desc, nullptr, &picture), "NV12 texture");
+    D3D11_RENDER_TARGET_VIEW_DESC target{DXGI_FORMAT_R8_UNORM, D3D11_RTV_DIMENSION_TEXTURE2D};
+    check(bench.device->CreateRenderTargetView(picture.Get(), &target, &luma), "luma view");
+    target.Format = DXGI_FORMAT_R8G8_UNORM;
+    check(bench.device->CreateRenderTargetView(picture.Get(), &target, &chroma), "chroma view");
+    converter.toNv12(view, pointer, luma.Get(), chroma.Get(), sharp);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    check(bench.device->CreateTexture2D(&desc, nullptr, &copy), "copy");
+    bench.context->CopyResource(copy.Get(), picture.Get());
+    D3D11_MAPPED_SUBRESOURCE map;
+    check(bench.context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &map), "copy");
+    Made made{w, h, Bytes(size_t(w) * h * 3 / 2)};
+    for (int y = 0; y < h * 3 / 2; y++) memcpy(&made.data[size_t(y) * w], (const uint8_t*)map.pData + size_t(y) * map.RowPitch, w);
+    bench.context->Unmap(copy.Get(), 0);
+    return made;
+}
+
+// A recording may be larger than the monitor. What the card makes of a picture then has to be what the arithmetic says.
+static void enlarging() {
+    puts("recordings that are larger than the monitor");
+    Bench bench;
+    const int w = 640, h = 360;
+    uint32_t dice = 7;
+    std::vector<uint32_t> pixels(size_t(w) * h);
+    for (auto& p : pixels) p = 0xFF000000 | (dice = dice * 1664525 + 1013904223) >> 8;  // nothing is harder than noise
+    const auto view = bench.image(w, h, [&](int x, int y) { return pixels[size_t(y) * w + x]; });
+    // The colour at a point of the large picture, between those of the small one. The weights are those of Catmull and Rom.
+    auto between = [&](double u, double v) {
+        std::array<double, 3> sum{};
+        auto weights = [](double f) { return std::array{f * (-0.5 + f * (1 - 0.5 * f)), 1 + f * f * (-2.5 + 1.5 * f), f * (0.5 + f * (2 - 1.5 * f)), f * f * (-0.5 + 0.5 * f)}; };
+        const int x = (int)std::floor(u - 0.5), y = (int)std::floor(v - 0.5);
+        const auto across = weights(u - 0.5 - x), down = weights(v - 0.5 - y);
+        for (int j = 0; j < 4; j++)
+            for (int i = 0; i < 4; i++) {
+                const uint32_t p = pixels[size_t(std::clamp(y + j - 1, 0, h - 1)) * w + std::clamp(x + i - 1, 0, w - 1)];
+                for (int k = 0; k < 3; k++) sum[k] += across[i] * down[j] * (p >> (16 - 8 * k) & 255) / 255;
+            }
+        for (double& s : sum) s = std::clamp(s, 0.0, 1.0);
+        return sum;
+    };
+    auto grey = [](const std::array<double, 3>& c) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+    for (double times : {1.5, 2.0, 3.0}) {
+        Converter converter(bench.device.Get(), int(w * times), int(h * times));
+        converter.setSource({w, h});
+        const Made made = convert(bench, converter, int(w * times), int(h * times), view.Get(), nullptr, false);
+        double worst = 0, sum = 0, tint = 0;
+        int n = 0;
+        for (int y = 0; y < made.h; y += 3)
+            for (int x = y / 3 % 5; x < made.w; x += 5, n++) {
+                const double off = std::fabs(made.luma(x, y) - 16 - 219 * grey(between((x + 0.5) / times, (y + 0.5) / times)));
+                worst = std::max(worst, off), sum += off;
+            }
+        for (int y = 0; y < made.h / 2 && times >= 2; y += 3)
+            for (int x = y / 3 % 5; x < made.w / 2; x += 5) {
+                const auto c = between((2 * x + 0.5) / times, (2 * y + 1.0) / times);
+                const double g = grey(c);
+                tint = std::max({tint, std::fabs(made.chroma(x, y, 0) - 128 - 224 * (c[2] - g) / 1.8556), std::fabs(made.chroma(x, y, 1) - 128 - 224 * (c[0] - g) / 1.5748)});
+            }
+        expect(worst < 3 && sum / n < 0.5 && tint < 3, "%.1f times as large: the brightness is off by %.2f of 255 on average and %.1f at most, the colour by %.1f", times, sum / n, worst, tint);
+    }
+    // The pointer: a white square on black, at its place and in its size.
+    const auto night = bench.image(w, h, [](int, int) { return 0xFF000000; });
+    for (double times : {1.5, 3.0}) {
+        const int width = int(w * times), height = int(h * times);
+        Converter converter(bench.device.Get(), width, height);
+        converter.setSource({w, h});
+        converter.setPointer({16, 16, std::vector<uint32_t>(256, 0xFFFFFFFF), {}});
+        const POINT at{100, 200};
+        const Made made = convert(bench, converter, width, height, night.Get(), &at), without = convert(bench, converter, width, height, night.Get());
+        double light = 0, x = 0, y = 0, rest = 0;
+        for (int v = 0; v < height; v++) for (int u = 0; u < width; u++) {
+            const double one = (made.luma(u, v) - 16) / 219.0;
+            light += one, x += one * (u + 0.5), y += one * (v + 0.5), rest += without.luma(u, v) - 16;
+        }
+        expect(std::fabs(x / light / times - 108) < 0.05 && std::fabs(y / light / times - 208) < 0.05 && std::fabs(std::sqrt(light) / times - 16) < 0.1 && rest == 0,
+               "%.1f times as large the pointer is at %.2f, %.2f and %.2f wide", times, x / light / times - 8, y / light / times - 8, std::sqrt(light) / times);
+    }
+}
+
+// A film in raw BGRA becomes two clips beside it, plainly and with sharp colours, to see what each keeps at the same bit rate.
+static void filmBoth(const std::wstring& source, int w, int h, int fps, int codec, int megabits) {
+    Bench bench;
+    FILE* file = _wfsopen(source.c_str(), L"rb", _SH_DENYNO);
+    if (!file) throw Failure{E_FAIL, "no such film"};
+    std::vector<uint32_t> pixels(size_t(w) * h);
+    std::vector<ComPtr<ID3D11ShaderResourceView>> pictures;
+    while (fread(pixels.data(), 4, pixels.size(), file) == pixels.size()) pictures.push_back(bench.image(w, h, [&](int x, int y) { return pixels[size_t(y) * w + x]; }));
+    fclose(file);
+    for (bool sharp : {false, true}) {
+        const size_t bytes = film(bench, source + (sharp ? L".sharp.mp4" : L".plain.mp4"), (Codec)codec, w, h, fps, megabits * 1'000'000u, (int)pictures.size(), sharp, [&](int i) { return pictures[i]; });
+        printf("  %s, %d pictures, %s: %.1f Mbit/s\n", kCodecs[codec], (int)pictures.size(), sharp ? "sharp" : "plain", bytes * 8.0 * fps / pictures.size() / 1e6);
     }
 }
 
@@ -621,29 +836,32 @@ static void speed(int height, int first, int last) {
         for (int preset = first; preset <= last; preset++) {
             VideoEncoder::Config config{(Codec)c, w, h, 120'000, 1'000, 60'000'000, preset};
             std::atomic<int64_t> bytes = 0;
-            VideoEncoder encoder(bench.device.Get(), config, [&](EncodedFrame&& f) { bytes += f.data.size(); });
-            Converter converter(bench.device.Get(), w, h);
-            converter.setSource({w, h});
-            Ticks begin = now();
-            const int frames = 300;
-            for (int i = 0; i < frames; i++) feed(encoder, converter, (i / 3 & 1 ? a : b).Get(), i);
-            encoder.drain();
-            double s = double(now() - begin) / kSecond;
-            printf("  %s preset %d: %.0f frames a second, %.0f Mbit/s\n", kCodecs[c], preset, frames / s, bytes * 8 / 1e6 / (frames / 120.0));
+            try {
+                VideoEncoder encoder(bench.device.Get(), config, [&](EncodedFrame&& f) { bytes += f.data.size(); });
+                Converter converter(bench.device.Get(), w, h);
+                converter.setSource({w, h});
+                Ticks begin = now();
+                const int frames = h > 2160 ? 120 : 300;
+                for (int i = 0; i < frames; i++) feed(encoder, converter, (i / 3 & 1 ? a : b).Get(), i);
+                encoder.drain();
+                double s = double(now() - begin) / kSecond;
+                printf("  %s preset %d: %.0f frames a second, %.0f Mbit/s\n", kCodecs[c], preset, frames / s, bytes * 8 / 1e6 / (frames / 120.0));
+            } catch (const Failure& f) { printf("  %s preset %d: %s\n", kCodecs[c], preset, f.what.c_str()); }
         }
 }
 
 // The real monitor and the real sound for a few seconds. Only figures are looked at. A screenshot from the
 // middle has to be found again in the recording.
-static void screen(int seconds, int fps, int codec) {
-    printf("real screen: %d s at %d fps, %s\n", seconds, fps, kCodecs[codec]);
+static void screen(int seconds, int fps, int codec, int height) {
+    printf("real screen: %d s at %d fps, %s, %d lines\n", seconds, fps, kCodecs[codec], height);
     Settings settings;
     settings.fps = fps;
     settings.codec = codec;
+    settings.height = height;
     settings.replay = false;
     settings.microphone = false;
-    settings.folder = scratch + L"\\screen";
-    settings.gameFolders = false;
+    settings.folder = scratch + textf(L"\\screen%d-%d", codec, height);
+    int width = 0, lines = 0;
     std::mutex lock;
     std::vector<EngineEvent> events;
     {
@@ -658,6 +876,7 @@ static void screen(int seconds, int fps, int codec) {
         Sleep(seconds * 500 + 500);
         auto s = engine.status();
         printf("  %dx%d, %.3f fps, %d Mbit/s planned\n", s.width, s.height, s.fps, s.megabits);
+        width = s.width, lines = s.height;
         engine.toggleRecording();
         for (int i = 0; i < 300; i++) {
             Sleep(10);
@@ -681,7 +900,7 @@ static void screen(int seconds, int fps, int codec) {
         for (size_t i = 1; i < times.size(); i++) longest = std::max(longest, times[i] - times[i - 1]);
         expect(times.size() > size_t(seconds * 20) && longest < 0.05, "%zu frames, longest step %.1f ms", times.size(), longest * 1000);
         printf("%s", tool(L"ffprobe.exe", L"-v error -show_entries stream=codec_name,profile,level,avg_frame_rate,nb_frames,duration,color_space,color_range -of compact \"" + e.path + L"\"").c_str());
-        std::string likeness = tool(L"ffmpeg.exe", L"-v error -i \"" + e.path + L"\" -i \"" + shot + L"\" -lavfi \"[1:v]scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,"
+        std::string likeness = tool(L"ffmpeg.exe", L"-v error -i \"" + e.path + L"\" -i \"" + shot + textf(L"\" -lavfi \"[1:v]scale=%d:%d:out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,", width, lines) +
                                                    L"format=yuv420p[s];[0:v][s]psnr=stats_file=-:repeatlast=1\" -f null -");
         double best = 0;
         for (size_t at = 0; (at = likeness.find("psnr_avg:", at)) != std::string::npos; at += 9) best = std::max(best, likeness.compare(at + 9, 3, "inf") ? atof(likeness.c_str() + at + 9) : 99.0);
@@ -793,8 +1012,54 @@ float4 ps(float4 at : SV_Position) : SV_Target {
     }
 };
 
+// What it costs the card to turn one picture into the one for the encoder, plainly and with sharp colours.
+static void conversionCost(int h) {
+    Bench bench;
+    Scene scene(bench);
+    scene.draw(1);
+    const int w = h * 16 / 9;
+    printf("conversion of a picture of %d x %d to %d x %d\n", scene.w, scene.h, w, h);
+    uint32_t dice = 1;
+    const auto edges = bench.image(scene.w, scene.h, [&](int x, int y) { return thinLines(x % 1280, y % 720) ^ ((dice = dice * 1664525 + 1013904223) >> 8 & 0x0F0F0F); });
+    D3D11_TEXTURE2D_DESC desc{(UINT)w, (UINT)h, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    ComPtr<ID3D11Texture2D> picture;
+    check(bench.device->CreateTexture2D(&desc, nullptr, &picture), "NV12 texture");
+    ComPtr<ID3D11RenderTargetView> luma, chroma;
+    D3D11_RENDER_TARGET_VIEW_DESC target{DXGI_FORMAT_R8_UNORM, D3D11_RTV_DIMENSION_TEXTURE2D};
+    check(bench.device->CreateRenderTargetView(picture.Get(), &target, &luma), "luma view");
+    target.Format = DXGI_FORMAT_R8G8_UNORM;
+    check(bench.device->CreateRenderTargetView(picture.Get(), &target, &chroma), "chroma view");
+    ComPtr<ID3D11Query> clock, from, to;
+    const D3D11_QUERY_DESC disjoint{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, stamp{D3D11_QUERY_TIMESTAMP, 0};
+    check(bench.device->CreateQuery(&disjoint, &clock), "query");
+    check(bench.device->CreateQuery(&stamp, &from), "query");
+    check(bench.device->CreateQuery(&stamp, &to), "query");
+    auto wait = [&](ID3D11Query* query, void* out, UINT size) { while (bench.context->GetData(query, out, size, 0) == S_FALSE) std::this_thread::yield(); };
+    Converter converter(bench.device.Get(), w, h);
+    converter.setSource({scene.w, scene.h});
+    for (int round = 0; round < 4; round++)  // the first one wakes the card up
+        for (ID3D11ShaderResourceView* view : {scene.view.Get(), edges.Get()})
+            for (bool sharp : {false, true}) {
+                const int times = 500 * 1440 / h;
+                bench.context->Begin(clock.Get());
+                bench.context->End(from.Get());
+                for (int i = 0; i < times; i++) converter.toNv12(view, nullptr, luma.Get(), chroma.Get(), sharp);
+                bench.context->End(to.Get());
+                bench.context->End(clock.Get());
+                D3D11_QUERY_DATA_TIMESTAMP_DISJOINT rate{};
+                uint64_t begun = 0, ended = 0;
+                wait(clock.Get(), &rate, sizeof rate);
+                wait(from.Get(), &begun, sizeof begun);
+                wait(to.Get(), &ended, sizeof ended);
+                const double each = double(ended - begun) / rate.Frequency * 1e6 / times;
+                if (round) printf("        %s, %s: %5.1f us, %.2f %% of the card at 120 pictures a second%s\n", view == edges.Get() ? "nothing but edges" : "like a game      ", sharp ? "sharp" : "plain", each, each * 120 / 1e4, rate.Disjoint ? " (its clock changed)" : "");
+            }
+}
+
 // How much of the picture survives the encoder. The reference is what the encoder was given.
-static void quality(int codec, int megabits, int fps, int preset, bool constant) {
+static const char* kModes[] = {"CBR", "VBR", "ABR"};  // the numbers of RateMode
+
+static void quality(int codec, int megabits, int fps, int preset, int mode) {
     constexpr int kFrames = 240;
     Bench bench;
     Scene scene(bench);
@@ -810,7 +1075,7 @@ static void quality(int codec, int megabits, int fps, int preset, bool constant)
     VideoFormat format;
     int64_t bytes = 0;
     {
-        VideoEncoder::Config config{(Codec)codec, scene.w, scene.h, uint32_t(fps * 1000), 1'000, uint32_t(megabits) * 1'000'000u, preset, constant};
+        VideoEncoder::Config config{(Codec)codec, scene.w, scene.h, uint32_t(fps * 1000), 1'000, uint32_t(megabits) * 1'000'000u, preset, (RateMode)mode};
         VideoEncoder encoder(bench.device.Get(), config, [&](EncodedFrame&& f) {
             bytes += f.data.size();
             packets.push_back({std::move(f.data), f.index, f.key, f.index * kSecond / fps});
@@ -842,7 +1107,7 @@ static void quality(int codec, int megabits, int fps, int preset, bool constant)
         size_t at = report.find(name);
         return at == std::string::npos ? -1.0 : atof(report.c_str() + at + strlen(name));
     };
-    printf("  %s %d Mbit/s, %s: VMAF %.2f, PSNR %.2f dB, really %.1f Mbit/s\n", kCodecs[codec], megabits, constant ? "constant" : "variable", figure("VMAF score: "), figure("average:"), bytes * 8.0 * fps / kFrames / 1e6);
+    printf("  %s %d Mbit/s, %s: VMAF %.2f, PSNR %.2f dB, really %.1f Mbit/s\n", kCodecs[codec], megabits, kModes[mode], figure("VMAF score: "), figure("average:"), bytes * 8.0 * fps / kFrames / 1e6);
     if (figure("VMAF score: ") < 0) printf("%s", report.substr(report.size() > 1500 ? report.size() - 1500 : 0).c_str());
     DeleteFileW(path.c_str());
 }
@@ -859,8 +1124,8 @@ static int decoded(const std::wstring& path, bool card, std::string& complaint) 
 }
 
 // A constant rate means that every second of a file has the size that was asked for, whatever the picture does.
-static void rate(int c, int megabits, int fps, bool constant) {
-    printf("%s, %d Mbit/s, %s\n", kCodecs[c], megabits, constant ? "constant" : "variable");
+static void rate(int c, int megabits, int fps) {
+    printf("%s, %d Mbit/s, constant\n", kCodecs[c], megabits);
     constexpr int kSeconds = 4;
     Bench bench;
     Scene scene(bench);
@@ -869,7 +1134,7 @@ static void rate(int c, int megabits, int fps, bool constant) {
         std::vector<double> real(kSeconds), size(kSeconds);
         VideoFormat format;
         {
-            VideoEncoder::Config config{(Codec)c, scene.w, scene.h, uint32_t(fps * 1000), 1'000, uint32_t(megabits) * 1'000'000u, 4, constant};
+            VideoEncoder::Config config{(Codec)c, scene.w, scene.h, uint32_t(fps * 1000), 1'000, uint32_t(megabits) * 1'000'000u, 4};
             VideoEncoder encoder(bench.device.Get(), config, [&](EncodedFrame&& f) {
                 real[f.index / fps] += f.data.size() * 8 / 1e6;
                 packets.push_back({std::move(f.data), f.index, f.key, kSecond + f.index * kSecond / fps});
@@ -913,13 +1178,49 @@ static void rate(int c, int megabits, int fps, bool constant) {
                 if (i || !moving) worst = std::max(worst, std::fabs(size[i] / megabits - 1));
             }
         }
-        expect(!constant || worst < (moving ? 0.06 : 0.01), "%s: seconds of%s Mbit, the pictures needed%s, %.1f MB in memory", moving ? "in motion" : "standing still", text.c_str(), needed.c_str(), replay.bytes() / 1e6);
+        expect(worst < (moving ? 0.06 : 0.01), "%s: seconds of%s Mbit, the pictures needed%s, %.1f MB in memory", moving ? "in motion" : "standing still", text.c_str(), needed.c_str(), replay.bytes() / 1e6);
         for (auto& name : {path, other}) {
             std::string complaint;
             const bool card = (moving == 1) == (name == path);
             const int frames = decoded(name, card, complaint);
             expect(frames == kSeconds * fps, "ffmpeg reads the %s without complaints %s: %d pictures %s", name == path ? "replay" : "recording", card ? "on the card" : "in software", frames, complaint.substr(0, 400).c_str());
         }
+    }
+}
+
+// The other two ways to spend the bits: fast scenes between calm ones.
+static void modes(int c, int megabits) {
+    printf("%s, %d Mbit/s, the average and what calm scenes save\n", kCodecs[c], megabits);
+    constexpr int kSeconds = 12, kFps = 60;
+    Bench bench;
+    Scene scene(bench);
+    for (int mode : {2, 1}) {
+        std::vector<double> size(kSeconds);
+        {
+            VideoEncoder::Config config{(Codec)c, scene.w, scene.h, kFps * 1000, 1'000, uint32_t(megabits) * 1'000'000u, 4, (RateMode)mode};
+            VideoEncoder encoder(bench.device.Get(), config, [&](EncodedFrame&& f) { size[f.index / kFps] += f.data.size() * 8 / 1e6; });
+            Converter converter(bench.device.Get(), scene.w, scene.h);
+            converter.setSource({scene.w, scene.h});
+            double at = 0.4;
+            for (int i = 0; i < kSeconds * kFps; i++) {
+                const int part = i / kFps % 6;                                 // two seconds each: standing still, a slow look around, running
+                at += (part < 2 ? 0 : part < 4 ? 0.15 : 1.0) / kFps;
+                scene.draw(at);
+                feed(encoder, converter, scene.view.Get(), i);
+            }
+            encoder.drain();
+        }
+        std::string text;
+        double mean[3] = {}, all = 0;
+        for (int i = 0; i < kSeconds; i++) {
+            char part[20];
+            snprintf(part, sizeof part, " %.0f", size[i]);
+            text += part;
+            mean[i % 6 / 2] += size[i] / (kSeconds / 3);
+            all += size[i] / kSeconds;
+        }
+        const bool good = mode == (int)RateMode::Average ? std::fabs(all / megabits - 1) < 0.15 && mean[2] > 1.2 * megabits : all < 0.7 * megabits && mean[0] < 0.2 * megabits;
+        expect(good, "%s: seconds of%s Mbit, %.0f on average, %.0f standing still, %.0f walking, %.0f running", kModes[mode], text.c_str(), all, mean[0], mean[1], mean[2]);
     }
 }
 
@@ -1059,6 +1360,31 @@ static void cost(int fps, int codec, int weight, int height, int rounds) {
     auto s = session.statistics();
     printf("  %.0f pictures a second without; the capture takes %.1f %% +- %.1f (middle %.1f, %zu of %zu stretches), %.2f ms for each of %.0f fps; %lld skipped, longest wait %.1f ms\n", top, sum,
            2 * std::sqrt(square / losses.size() / (losses.size() - 1)), losses[losses.size() / 2], losses.size(), on.size(), 10 * losses[losses.size() / 2] / session.fps(), session.fps(), s.skipped, s.lateness);
+}
+
+// How many new pictures of the monitor a recording gets beside whatever runs just now. For a person to start while a real
+// game is in front, and to read. The other checks open no window, so nothing keeps the card and the monitor as busy as a
+// game does. That is how the versions 1.6.0 to 1.8.0 lost two of five pictures in CS2 and passed all of them.
+static void smooth(int seconds, int rounds) {
+    puts("new pictures of the monitor in a recording");
+    Session::Listener listener;
+    listener.video = [](const VideoPacket&) {};
+    listener.sound = [](int, const SoundPacket&, Ticks) {};
+    listener.failed = [](const std::string& reason) { expect(false, "%s", reason.c_str()); };
+    VideoConfig video;
+    video.codec = Codec::HEVC;
+    Session session(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), video, {}, listener);
+    for (int i = 0; i < 2 * rounds; i++) {
+        session.setSparing(i % 2);
+        Sleep(400);
+        const auto a = session.statistics();
+        const Ticks from = now();
+        Sleep(seconds * 1000);
+        const auto b = session.statistics();
+        const double span = double(now() - from) / kSecond;
+        printf("  %s: %.1f taken from the monitor a second, %.1f of %.1f in the recording are new\n", i % 2 ? "as on the desktop" : "as beside a game ", (b.images - a.images) / span,
+               (b.frames - a.frames - b.repeated + a.repeated) / span, (b.frames - a.frames) / span);
+    }
 }
 
 static bool until(double seconds, const std::function<bool()>& good);
@@ -1297,6 +1623,35 @@ static void counter() {
     lateness();
 }
 
+// The number under which the Explorer that runs here looks for the picture of a file. Programs may go by another one. 0 if it does not run.
+static uint64_t explorersNumber(const std::wstring& path) {
+    const size_t cut = path.find_last_of(L'\\');
+    VARIANT desktop{}, nothing{}, folder{}, number{};
+    desktop.vt = VT_I4;
+    desktop.lVal = CSIDL_DESKTOP;
+    folder.vt = VT_BSTR;
+    folder.bstrVal = SysAllocString(path.substr(0, cut).c_str());
+    BSTR name = SysAllocString(path.c_str() + cut + 1), property = SysAllocString(L"System.ThumbnailCacheId");
+    long handle = 0;
+    ComPtr<IShellWindows> windows;
+    ComPtr<IDispatch> found, document, application;
+    ComPtr<IWebBrowser2> browser;
+    ComPtr<IShellFolderViewDual> view;
+    ComPtr<IShellDispatch> shell;
+    ComPtr<Folder> place;
+    ComPtr<FolderItem> file;
+    ComPtr<FolderItem2> item;
+    const bool told = SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&windows))) &&
+        windows->FindWindowSW(&desktop, &nothing, SWC_DESKTOP, &handle, SWFO_NEEDDISPATCH, &found) == S_OK && SUCCEEDED(found.As(&browser)) &&
+        SUCCEEDED(browser->get_Document(&document)) && SUCCEEDED(document.As(&view)) && SUCCEEDED(view->get_Application(&application)) && SUCCEEDED(application.As(&shell)) &&
+        shell->NameSpace(folder, &place) == S_OK && place->ParseName(name, &file) == S_OK && SUCCEEDED(file.As(&item)) &&
+        item->ExtendedProperty(property, &number) == S_OK && SUCCEEDED(VariantChangeType(&number, &number, 0, VT_UI8));
+    SysFreeString(name);
+    SysFreeString(property);
+    VariantClear(&folder);
+    return told ? number.ullVal : 0;
+}
+
 // Explorer shows a picture of every clip, also of those that Windows cannot decode.
 static void explorer() {
     puts("previews for Explorer");
@@ -1334,12 +1689,30 @@ static void explorer() {
         for (int s = 0; s < 24; s += 8) if (a < 0 || std::abs(int(a >> s & 255) - int(b >> s & 255)) > 12) return false;
         return true;
     };
+    // What the Explorer that runs here finds for a clip.
+    ComPtr<IThumbnailCache> kept;
+    check(CoCreateInstance(CLSID_LocalThumbnailCache, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&kept)), "LocalThumbnailCache");
+    auto finds = [&](const std::wstring& path) {
+        ComPtr<ISharedBitmap> picture;
+        WTS_CACHEFLAGS quality{};
+        WTS_THUMBNAILID id{};
+        const uint64_t number = explorersNumber(path);
+        memcpy(id.rgbKey, &number, sizeof number);
+        return number && SUCCEEDED(kept->GetThumbnailByID(id, 96, &picture, &quality));
+    };
+    // Replaces a file by an exact copy, which Windows has never seen.
+    auto renew = [](const std::wstring& path) {
+        CopyFileW(path.c_str(), (path + L".copy").c_str(), FALSE);
+        MoveFileExW((path + L".copy").c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    };
     for (auto name : {L"\\A game\\other name.mp4", L"\\late.mp4"}) DeleteFileW((folder + name).c_str());
     for (int i = 0; i < 3; i++) expect(encode(made[i]), "a clip in %s", utf8(made[i].codec).substr(0, 9).c_str());
     const bool before[] = {hasPreview(folder + made[0].name), hasPreview(folder + made[1].name), hasPreview(folder + made[2].name)};
     const int alone[] = {look(folder + made[0].name, 256), look(folder + made[1].name, 256)};
     printf("  Windows alone: HEVC %s, AV1 %s\n", alone[0] < 0 ? "nothing" : "a picture", alone[1] < 0 ? "nothing" : "a picture");
-    expect(!before[0] && !before[1] && !before[2], "at first there is nothing");
+    const bool runs = explorersNumber(folder + made[0].name) != 0;
+    if (!runs) puts("  Explorer does not run here");
+    expect(!before[0] && !before[1] && !before[2] && !(runs && finds(folder + made[0].name)), "at first there is nothing");
     PROCESS_MEMORY_COUNTERS_EX memory{sizeof memory};
     auto privately = [&] { GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&memory, sizeof memory); return memory.PrivateUsage / 1048576.0; };
     const double bare = privately();
@@ -1355,6 +1728,7 @@ static void explorer() {
             const int got = look(folder + m.name, size);
             expect(alike(got, m.rgb), "%s at %d: %06X", utf8(m.name + 1).c_str(), size, got);
         }
+        if (runs) expect(finds(folder + made[0].name) && finds(folder + made[1].name) && finds(folder + made[2].name), "the Explorer that runs here finds them");
         // One that is saved later.
         encode(made[3]);
         begin = now();
@@ -1365,14 +1739,23 @@ static void explorer() {
         const std::wstring from = folder + made[0].name, to = game + L"\\other name.mp4";
         MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING);
         expect(alike(look(to, 256), made[0].rgb), "another name takes it along");
-        // Somebody cleans up the disk. Here the files themselves are replaced by exact copies, which Windows has never seen.
-        for (auto& path : {folder + made[3].name, folder + made[1].name}) {
-            CopyFileW(path.c_str(), (path + L".copy").c_str(), FALSE);
-            MoveFileExW((path + L".copy").c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
-        }
+        if (runs) expect(finds(to) && finds(folder + made[3].name), "Explorer finds these, too");
+        // Somebody cleans up the disk. Here the files themselves are new ones for Windows.
+        for (auto& path : {folder + made[3].name, folder + made[1].name}) renew(path);
         const bool gone = !hasPreview(folder + made[3].name) && !hasPreview(folder + made[1].name);
         library.open(folder);
         expect(gone && until(10, [&] { return hasPreview(folder + made[3].name) && hasPreview(folder + made[1].name); }), "after a clean-up they come back");
+        // The versions before 1.8 gave Windows only the number that programs go by.
+        const std::wstring late = folder + made[3].name, drawn = scratch + L"\\white.jpg";
+        ComPtr<IThumbnailStreamCache> store;
+        ComPtr<IStream> data;
+        renew(late);
+        const bool half = savePicture({320, 180, std::vector<uint32_t>(320 * 180, 0xFFFFFFFF)}, drawn, true) &&
+            SUCCEEDED(SHCreateStreamOnFileEx(drawn.c_str(), STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, nullptr, &data)) &&
+            SUCCEEDED(CoCreateInstance(__uuidof(ThumbnailStreamCache), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&store))) &&
+            SUCCEEDED(store->SetThumbnailStream(late.c_str(), 0, {320, 180}, data.Get())) && alike(look(late, 256), made[3].rgb) && !hasPreview(late);
+        library.open(folder);
+        expect(half && until(10, [&] { return hasPreview(late); }) && (!runs || finds(late)), "one with the usual number alone gets the other one");
     }
     for (auto name : {L"\\A game\\other name.mp4", L"\\A game\\second.mp4", L"\\third.mp4", L"\\late.mp4"}) DeleteFileW((folder + name).c_str());
 }
@@ -1785,7 +2168,7 @@ static void statistics() {
     };
     const Settings old = load("statsLine=1\r\nstatsInterval=500\r\n"), column = load("statsLine=0\r\n");
     Settings made;
-    made.statsLayout = Settings::Bar, made.graphStyle = Settings::Area, made.graphSpan = 10, made.panelPage = 3, made.panelTab = 1, made.megabits = 45, made.statsPerLine = 0, made.graphFirst = made.statsFramesFirst = true, made.graphSize = 150;
+    made.statsLayout = Settings::Bar, made.graphStyle = Settings::Area, made.graphSpan = 10, made.panelPage = 4, made.panelTab = 1, made.panelCard = 2, made.megabits = 45, made.statsPerLine = 0, made.graphFirst = made.statsFramesFirst = true, made.graphSize = 150;
     made.save();
     Settings again;
     again.load();
@@ -1825,12 +2208,22 @@ static void pictureMotion() {
     });
 }
 
+// A card and a monitor that can do everything.
+static NvidiaState madeUpNvidia() {
+    NvidiaState s;
+    s.there = s.known = s.canScale = s.canSync = s.canColor = s.canVibrance = true;
+    s.modes = std::make_shared<std::vector<ScreenMode>>(std::vector<ScreenMode>{{2560, 1440, 144}, {2560, 1440, 120}, {2560, 1440, 60}, {1920, 1080, 144}, {1920, 1080, 120}, {1920, 1080, 60}, {1680, 1050, 60},
+                                                                                {1280, 960, 144}, {1280, 960, 75}, {1280, 960, 60}, {1280, 720, 60}, {800, 600, 75}, {800, 600, 60}});
+    s.now.mode = s.modes->front();
+    return s;
+}
+
 // Stands in for the program around the menu and writes down what is asked of it.
 struct FakeHost : PanelHost {
     Settings now;
     PanelData shown;
     std::string calls;
-    bool listening = false;
+    bool listening = false, watching = false;
     std::map<std::wstring, ComPtr<ID2D1Bitmap1>> previews;
     Graphics* graphics = nullptr;
     float width = 1920, height = 1080;
@@ -1861,6 +2254,7 @@ struct FakeHost : PanelHost {
         shown.refresh = 143.973;
         shown.freeBytes = 743'000'000'000;
         shown.microphoneLevel = 0.2f;
+        shown.nvidia = madeUpNvidia();
     }
     const Settings& settings() override { return now; }
     PanelData look() override {
@@ -1889,8 +2283,6 @@ struct FakeHost : PanelHost {
     void change(const Settings& s) override { now = s; calls += "change "; }
     void record() override { calls += "record "; }
     void saveReplay() override { calls += "save "; }
-    void screenshot() override { calls += "shot "; }
-    void snip() override { calls += "snip "; }
     void play(const ClipFile&, bool cut) override { calls += cut ? "cut " : "play "; }
     void reveal(const ClipFile&) override { calls += "reveal "; }
     void remove(const ClipFile&) override { calls += "remove "; }
@@ -1927,6 +2319,9 @@ struct FakeHost : PanelHost {
         dragged += dragging;
     }
     void voice(bool on) override { calls += on ? "voice " : "silence "; }
+    void watchNvidia(bool on) override { watching = on; }
+    void setNvidia(const NvidiaSettings& s) override { shown.nvidia.now = s, calls += "nvidia "; }
+    void keepMode(bool keep) override { calls += keep ? "keep " : "undo "; }
 };
 
 static const std::wstring kFirstClip = L"C:\\Clips\\0.mp4";  // where the newest file of the gallery is
@@ -1985,15 +2380,21 @@ struct Desk {
         click("list", line);
     }
     bool there(const char* name, uint32_t more = 0) const { return panel.place(name, more).w > 0; }
+    // A page anew, and one of its chapters if it has any.
+    void open(Panel::Page page, int chapter = 0) {
+        panel.opened(page, page == Panel::Page::Settings ? (Panel::Tab)chapter : Panel::Tab::Video);
+        draw(3);
+        if (page == Panel::Page::Nvidia) click("nv.page", (uint32_t)chapter);
+    }
 };
 
-static const char* const kBoxes[][2] = {  // every gear, and something in the box that it opens
-    {"replay.more", "length"}, {"mic.more", "mic.volume"}, {"sound.more", "sound.volume"},
-    {"stats.more", "stats.scale"}, {"graph.more", "graph.span"}, {"messages.more", "messages.of"}, {"indicator.more", "indicator.corner"}, {"rate.more", "rate.mode"}, {"color", "color.bar"}};
-// The page on which it is.
-static std::pair<Panel::Page, Panel::Tab> pageOf(size_t box) {
-    return {box < 3 ? Panel::Page::Capture : box < 7 ? Panel::Page::Interface : Panel::Page::Settings, box < 8 ? Panel::Tab::Video : Panel::Tab::Menu};
-}
+// Every gear, something in the box that it opens, and the page on which it is.
+struct Gear { const char *name, *inside; Panel::Page page; int chapter = 0; };
+static const Gear kGears[] = {
+    {"replay.more", "length", Panel::Page::Capture}, {"mic.more", "mic.volume", Panel::Page::Capture}, {"sound.more", "sound.volume", Panel::Page::Capture},
+    {"stats.more", "stats.scale", Panel::Page::Interface}, {"graph.more", "graph.span", Panel::Page::Interface}, {"messages.more", "messages.of", Panel::Page::Interface}, {"indicator.more", "indicator.corner", Panel::Page::Interface},
+    {"nv.scaling.more", "nv.scaler", Panel::Page::Nvidia, (int)Panel::Card::Display}, {"nv.limit.more", "nv.quiet", Panel::Page::Nvidia, (int)Panel::Card::Games}, {"nv.sync.more", "nv.triple", Panel::Page::Nvidia, (int)Panel::Card::Games},
+    {"nv.power.more", "nv.threads", Panel::Page::Nvidia, (int)Panel::Card::Games}, {"nv.textures.more", "nv.fxaa", Panel::Page::Nvidia, (int)Panel::Card::Games}, {"color", "color.bar", Panel::Page::Settings, (int)Panel::Tab::Menu}};
 
 static void panel() {
     puts("menu");
@@ -2006,22 +2407,21 @@ static void panel() {
     d.click("replay");
     expect(!host.now.replay, "the replay can be switched off");
     did("replay", "change ");
-    for (auto [name, call] : {std::pair{"save", "save "}, {"record", "record "}, {"shot", "shot "}}) d.click(name), did(name, call);
+    for (auto [name, call] : {std::pair{"save", "save "}, {"record", "record "}}) d.click(name), did(name, call);
+    expect(!d.there("shot") && !d.there("snip"), "screenshots and the scissors have only their keys");
 
     // What lies behind the gears.
-    for (size_t i = 0; i < std::size(kBoxes); i++) {
-        auto [page, tab] = pageOf(i);
-        d.panel.opened(page, tab);
-        d.draw(3);
-        const bool before = d.there(kBoxes[i][1]);
-        d.click(kBoxes[i][0]);
-        const bool opened = d.there(kBoxes[i][1]);
-        d.click(kBoxes[i][0]);
-        const bool closed = !d.there(kBoxes[i][1]);
-        d.click(kBoxes[i][0]);
+    for (auto& gear : kGears) {
+        d.open(gear.page, gear.chapter);
+        const bool before = d.there(gear.inside);
+        d.click(gear.name);
+        const bool opened = d.there(gear.inside);
+        d.click(gear.name);
+        const bool closed = !d.there(gear.inside);
+        d.click(gear.name);
         d.panel.key(VK_ESCAPE, 0);
         d.draw(2);
-        expect(!before && opened && closed && !d.there(kBoxes[i][1]), "%s opens, closes and leaves with Esc", kBoxes[i][0]);
+        expect(!before && opened && closed && !d.there(gear.inside), "%s opens, closes and leaves with Esc", gear.name);
     }
     did("nothing else happened", "");
     d.panel.opened(Panel::Page::Capture);
@@ -2041,6 +2441,41 @@ static void panel() {
     d.click("sound");
     expect(heard && !host.listening && !host.now.systemSound, "the microphone is only listened to while its level is shown");
     host.calls.clear();
+    d.click("replay.more");
+    d.draw(40);
+    const bool silent = d.panel.explained().empty();
+    Rect inside = d.panel.place("length");
+    d.panel.move(inside.cx(), inside.cy());
+    d.draw(40);
+    expect(silent && !d.panel.explained().empty(), "an open box explains itself, and what lies under it does not");
+    d.panel.key(VK_ESCAPE, 0);
+    d.draw(2);
+
+    // Whatever is pressed can be seen to be pressed, and comes to rest again.
+    {
+        Rect one = d.panel.place("save");
+        auto look = [&](int frames) {
+            const Picture p = d.draw(frames);
+            uint64_t sum = 0;
+            for (int y = int(one.y); y < int(one.bottom()); y++) for (int x = int(one.x); x < int(one.right()); x++) sum = sum * 31 + p.pixels[size_t(y) * p.width + x];
+            return sum;
+        };
+        d.panel.move(one.cx(), one.cy());
+        const uint64_t calm = look(30);
+        d.panel.button(true);
+        const uint64_t pressed = look(6);
+        d.panel.button(false);
+        look(1);
+        const bool moves = d.panel.wait() == 0;
+        const uint64_t after = look(40);
+        expect(pressed != calm && moves && after == calm && d.panel.wait() > 0, "a pressed button looks pressed, springs back and comes to rest");
+        // Both within one picture, as with a touch pad.
+        d.panel.button(true);
+        d.panel.button(false);
+        look(1);
+        expect(look(1) != calm && look(40) == calm, "the shortest click can be seen, too");
+        host.calls.clear();
+    }
 
     // Words that explain something come after a moment and go with a click.
     Rect at = d.panel.place("replay");
@@ -2059,7 +2494,7 @@ static void panel() {
     d.panel.button(false);
     d.draw(2);
     const bool moving = d.panel.wait() == 0 && d.there("game") && !d.there("record");
-    d.draw(12);
+    d.draw(18);
     expect(moving && d.panel.wait() > 0, "the next page moves in and comes to rest");
 
     // The gallery.
@@ -2293,7 +2728,7 @@ static void panel() {
     reopen();
     did("the clip is there again", "back ");
     expect(host.watched == low && d.there("clip.play") && host.shown.clip.position == 7 * kSecond && !host.shown.clip.playing, "and waits where it was stopped");
-    d.click("tab", 3);
+    d.click("tab", (uint32_t)Panel::Page::Settings);
     d.click("page", (uint32_t)Panel::Tab::Files);
     host.calls.clear();
     reopen();
@@ -2379,15 +2814,205 @@ static void panel() {
     d.click("counting");
     did("the button for the permission", "counting ");
 
+    // What NVIDIA's driver is set to.
+    auto& nv = host.shown.nvidia;
+    auto& g = nv.now.games;
+    const bool before = host.watching;
+    d.click("tab", (uint32_t)Panel::Page::Nvidia);
+    d.click("nv.page", (uint32_t)Panel::Card::Display);
+    expect(!before && host.watching && d.there("nv.gsync"), "the driver is asked while its page is seen");
+    host.calls.clear();
+    d.choose("nv.size", 1);
+    const bool same = nv.now.mode == ScreenMode{1920, 1080, 144};
+    d.choose("nv.rate", 1);
+    const bool slower = nv.now.mode == ScreenMode{1920, 1080, 120};
+    d.choose("nv.size", 2);
+    const bool only = nv.now.mode == ScreenMode{1680, 1050, 60};
+    d.choose("nv.size", 3);
+    expect(same && slower && only && nv.now.mode == ScreenMode{1280, 960, 60}, "another size keeps the rate if it can, otherwise it takes the highest");
+    did("each of them once", "nvidia nvidia nvidia nvidia ");
+    expect(!d.there("nv.keep"), "there is nothing to decide");
+    nv.trial = 15;
+    d.draw(3);
+    d.click("nv.keep");
+    d.click("nv.undo");
+    d.click("nv.gsync");
+    expect(!d.there("list"), "a new resolution waits for an answer, and G-SYNC waits for that");
+    did("both answers", "keep undo ");
+    nv.trial = 0;
+    d.draw(3);
+    d.choose("nv.gsync", 2);
+    d.choose("nv.scaling", 3);
+    d.click("nv.scaling.more");
+    d.click("nv.scaler");
+    const bool whole = nv.now.gsync == 2 && nv.now.scaling == 3 && !d.there("list");
+    d.choose("nv.scaling", 1);
+    d.click("nv.scaling.more");
+    d.choose("nv.scaler", 1);
+    expect(whole && nv.now.scaling == 1 && nv.now.scaler == 1, "only the card can enlarge by whole pixels, the rest the monitor does, too");
+    nv.canSync = false;
+    nv.now.scaling = -1;
+    d.draw(3);
+    d.click("nv.gsync");
+    const bool shut = !d.there("list");
+    d.click("nv.scaling");
+    expect(shut && d.there("list", 4) && nv.now.scaling == -1, "what the monitor does not offer cannot be chosen, and what another program has chosen has a name, too");
+    d.click("list", 0);
+    expect(nv.now.scaling == 0, "from there it is one click to the others");
+    nv.canSync = true;
+
+    d.click("nv.page", (uint32_t)Panel::Card::Color);
+    host.calls.clear();
+    bar = d.panel.place("nv.vibrance");
+    d.drag(bar.x + 5, bar.cy(), bar.x + bar.w * 0.8f, bar.cy());
+    expect(std::abs(nv.now.colors.vibrance - 80) < 3 && !host.calls.empty(), "the colours follow the mouse at once: %d", nv.now.colors.vibrance);
+    d.release();
+    bar = d.panel.place("nv.gamma");
+    d.press(bar.right() - 1, bar.cy());
+    expect(nv.now.colors.gamma == 280, "gamma up to %d", nv.now.colors.gamma);
+    d.click("nv.color.reset");
+    expect(nv.now.colors == NvidiaColors{}, "and all of them go back");
+    host.calls.clear();
+
+    d.click("nv.page", (uint32_t)Panel::Card::Games);
+    g.limit = 10;
+    g.sync = -1;
+    d.draw(30);
+    expect(host.calls.empty() && g.limit == 10, "what the menu cannot show stays as it is until it is touched");
+    bar = d.panel.place("nv.limit");
+    d.drag(bar.x + 5, bar.cy(), bar.x + bar.w * 0.5f, bar.cy());
+    did("dragging tells nothing yet", "");
+    d.release();
+    expect(g.limit > 120 && g.limit < 140, "a limit of %d FPS", g.limit);
+    did("letting go", "nvidia ");
+    d.drag(bar.x + 5, bar.cy(), bar.x - 20, bar.cy());
+    d.release();
+    expect(!g.limit, "to the left there is none");
+    d.click("nv.limit.more");
+    bar = d.panel.place("nv.quiet");
+    d.press(bar.right() - 1, bar.cy());
+    expect(g.quietLimit == 60, "and one for games in the background: %d", g.quietLimit);
+    d.choose("nv.latency", 2);
+    d.choose("nv.sync", 4);
+    d.choose("nv.power", 1);
+    d.choose("nv.textures", 3);
+    d.choose("nv.cache", 6);
+    d.click("nv.sync.more");
+    d.click("nv.triple");
+    d.click("nv.power.more");
+    d.choose("nv.threads", 2);
+    d.click("nv.textures.more");
+    d.choose("nv.filter", 4);
+    d.click("nv.fxaa");
+    expect(g == NvidiaGames{.latency = 2, .quietLimit = 60, .sync = 4, .triple = true, .power = 1, .threads = 2, .textures = 20, .anisotropy = 16, .fxaa = true, .cache = -1}, "everything for games can be chosen");
+    d.click("nv.games.reset");
+    expect(g == NvidiaGames{}, "and goes back at once");
+    d.panel.closed();
+    d.panel.opened();
+    d.draw(3);
+    expect(host.now.panelCard == (int)Panel::Card::Games && d.there("nv.latency"), "the menu opens at the same chapter");
+    nv.known = false;
+    d.draw(3);
+    const bool empty = d.there("nv.page") && !d.there("nv.latency");
+    const Rect lower = d.panel.place("tab", (uint32_t)Panel::Page::Settings);
+    nv.there = false;
+    d.draw(30);
+    expect(empty && d.there("record") && !d.there("tab", (uint32_t)Panel::Page::Nvidia) && d.panel.place("tab", (uint32_t)Panel::Page::Settings).y < lower.y && !host.watching, "without the driver there is no page for it");
+    nv = madeUpNvidia();
+    d.draw(3);
+    host.calls.clear();
+
     // Settings.
-    d.click("tab", 3);
-    d.choose("fps", 1);
-    expect(host.now.fps == 60, "60 frames chosen");
+    d.click("tab", (uint32_t)Panel::Page::Settings);
+    auto type = [&](const char* text) {
+        for (; *text; text++) d.panel.key(*text, 0);
+        d.draw(2);
+    };
+    d.click("fps");
+    type("75");
+    did("typing tells nothing yet", "");
+    d.panel.key(VK_RETURN, 0);
+    d.draw(2);
+    expect(host.now.fps == 75, "75 frames typed in: %d", host.now.fps);
+    did("once", "change ");
+    d.click("fps");
+    type("2");
+    d.panel.key(VK_ESCAPE, 0);
+    d.draw(2);
+    expect(host.now.fps == 75 && host.calls.empty(), "Esc leaves it as it was, and the menu open");
+    d.click("fps");
+    d.panel.key(VK_END, 0);
+    d.panel.key(VK_BACK, 0);
+    for (int code : {VK_NUMPAD6, VK_NUMPAD1, VK_BACK, VK_NUMPAD0}) d.panel.key(code, 0);
+    d.click("rate.mode");
+    expect(host.now.fps == 60 && d.there("list"), "a click elsewhere takes it and does its own work: %d", host.now.fps);
+    d.panel.key(VK_ESCAPE, 0);
+    d.click("fps");
+    type("500");
+    d.panel.key(VK_RETURN, 0);
+    d.draw(2);
+    const bool most = host.now.fps == 0;
+    d.click("fps");
+    type("1");
+    d.panel.key(VK_RETURN, 0);
+    d.draw(2);
+    expect(most && host.now.fps == 5, "more than the monitor shows means as many as it shows, and %d is the least", host.now.fps);
+    host.now.fps = 90;
+    d.draw(2);
+    host.calls.clear();
+    d.click("fps", 0u, 1);
+    d.click("fps", 0u, 1);
+    d.click("fps", 0u, 2);
+    did("the little arrows wait for the last click", "");
+    d.draw(60);
+    expect(host.now.fps == 91, "and then it is %d", host.now.fps);
+    did("told once", "change ");
+    at = d.panel.place("fps", 0u, 2);
+    d.drag(at.cx(), at.cy(), at.cx(), at.cy());
+    d.draw(48);  // held down
+    d.release(60);
+    expect(host.now.fps < 85 && host.now.fps > 70, "held down it runs: %d", host.now.fps);
+    d.click("fps");
+    d.panel.key(VK_UP, 0);
+    d.panel.wheel(1);
+    d.draw(2);
+    d.panel.wheel(1);
+    d.draw(2);
+    const int had = host.now.fps;
+    d.panel.key(VK_RETURN, 0);
+    d.draw(2);
+    expect(host.now.fps == had + 3, "arrow keys and the wheel: %d after %d", host.now.fps, had);
+    d.click("fps");
+    type("48");
+    d.panel.closed();
+    expect(host.now.fps == 48, "what has been typed counts when the menu is closed, too");
+    d.panel.opened();
+    d.draw(3);
+    host.now.fps = 120;
+    host.now.codec = 1;
+    d.choose("height", 0);
+    d.panel.move(-1, -1);
+    d.draw(30);
+    const VideoShape huge = shapeOf(host.now.video(), 2560, 1440, 143.973);
+    d.click("fps");
+    type("60");
+    d.panel.key(VK_RETURN, 0);
+    d.draw(2);
+    expect(host.now.height == 4320 && huge.width == 7680 && huge.height == 4320 && huge.fps == 40 && host.now.fps == 120, "8K is there, with as many pictures as the card manages: %.0f", huge.fps);
+    d.choose("height", 1);
+    const bool ultra = host.now.height == 2160;
+    d.choose("height", 2);
+    expect(ultra && host.now.height == 0, "4K, and the size of the monitor");
+    host.now.codec = 0;
+    const VideoShape wide_ = shapeOf({120, 4320, Codec::H264}, 2560, 1440, 144), long_ = shapeOf({0, 4320, Codec::HEVC}, 3440, 1440, 100), small_ = shapeOf({0, 720, Codec::H264}, 2560, 1440, 60);
+    expect(wide_.width == 4096 && wide_.height == 2304 && long_.width == 8192 && long_.height == 3428 && small_.width == 1280 && small_.height == 720 && small_.fps == 60, "each codec has its own end: %d x %d, %d x %d", wide_.width, wide_.height, long_.width, long_.height);
+    d.draw(2);
+    host.calls.clear();
     d.click("height");
     d.panel.key(VK_ESCAPE, 0);
     d.draw(2);
     expect(!d.there("list"), "Esc closes the list and not the menu");
-    did("so far", "change ");
+    did("so far", "");
     d.click("height");
     at = d.panel.place("tab", 0);
     d.press(at.cx(), at.cy());
@@ -2397,12 +3022,16 @@ static void panel() {
     d.release();
     expect(host.now.megabits > 110 && host.now.megabits < 135, "the bit rate dragged to %d", host.now.megabits);
     did("once", "change ");
-    d.click("rate.more");
     d.choose("rate.mode", 1);
-    expect(host.now.rateMode == 1, "it may vary");
+    const bool average = host.now.video().mode == RateMode::Average;
+    d.choose("rate.mode", 2);
+    const bool variable = host.now.video().mode == RateMode::Variable;
+    d.choose("rate.mode", 0);
+    expect(average && variable && host.now.video().mode == RateMode::Constant, "ABR, VBR and CBR");
+    const bool crisp = host.now.sharpColors;
+    d.click("sharp");
+    expect(crisp && !host.now.sharpColors, "sharp colors are there at first and can be switched off");
     host.calls.clear();
-    d.panel.key(VK_ESCAPE, 0);
-    d.draw(2);
 
     d.click("page", (uint32_t)Panel::Tab::Keys);
     d.click("key", (uint32_t)kSaveKey);
@@ -2498,23 +3127,22 @@ static void panel() {
     Canvas::shortened = &cut;
     host.now = {};
     host.shown.taken[kShotKey] = true;
+    nv.trial = 15;
+    nv.now.gsync = 2;
+    g.textures = 20;
     for (bool least : {true, false}) {
         if (least) host.now.panelWidth = (int)Panel::kMinWidth, host.now.panelHeight = (int)Panel::kMinHeight;
         else host.now = {};
         for (auto page : {Panel::Page::Capture, Panel::Page::Gallery, Panel::Page::Interface}) d.panel.opened(page), d.draw(3);
-        for (int tab = 0; tab < (int)Panel::Tab::Count; tab++) d.panel.opened(Panel::Page::Settings, (Panel::Tab)tab), d.draw(3);
+        for (int tab = 0; tab < (int)Panel::Tab::Count; tab++) d.open(Panel::Page::Settings, tab);
+        for (int card = 0; card < (int)Panel::Card::Count; card++) d.open(Panel::Page::Nvidia, card);
         for (int i : {0, 3}) {
             d.panel.opened(Panel::Page::Gallery);
             d.draw(3);
             d.click("clip", textf(L"C:\\Clips\\%d.mp4", i));
         }
     }
-    for (size_t i = 0; i < std::size(kBoxes); i++) {
-        auto [page, tab] = pageOf(i);
-        d.panel.opened(page, tab);
-        d.draw(3);
-        d.click(kBoxes[i][0]);
-    }
+    for (auto& gear : kGears) d.open(gear.page, gear.chapter), d.click(gear.name);
     host.now.statsLayout = Settings::Line;
     d.panel.opened(Panel::Page::Interface);
     d.draw(3);
@@ -2525,6 +3153,156 @@ static void panel() {
     cut.erase(std::ranges::unique(cut).begin(), cut.end());
     for (auto& s : cut) printf("        cut: %s\n", utf8(s).c_str());
     expect(cut.empty(), "every word has room");
+}
+
+// ---------------------------------------------------------------- NVIDIA's settings
+
+// A driver that only remembers what it is told.
+struct FakeDriver final : NvidiaDriver {
+    std::atomic<int> slow = 0, writes = 0;   // so many ms a change takes, so often something was changed
+    std::atomic<bool> stubborn = false, kept = false, resting = false;
+    std::function<void()> changed;           // the resolution
+    bool there() override { return true; }
+    NvidiaState read(const std::wstring&) override {
+        NvidiaState s = madeUpNvidia();
+        s.now = look();
+        return s;
+    }
+    bool write(const std::wstring&, const NvidiaSettings& from, const NvidiaSettings& to) override {
+        Sleep(slow);
+        if (stubborn) return false;
+        const bool blinks = !(from.mode == to.mode);
+        {
+            std::lock_guard guard(lock_);
+            if (blinks) has_.mode = to.mode;
+            if (from.scaling != to.scaling) has_.scaling = to.scaling;
+            if (from.scaler != to.scaler) has_.scaler = to.scaler;
+            if (from.gsync != to.gsync) has_.gsync = to.gsync;
+            if (!(from.colors == to.colors)) has_.colors = to.colors;
+            if (!(from.games == to.games)) has_.games = to.games;
+        }
+        writes++;
+        if (blinks && changed) changed();
+        return true;
+    }
+    bool keep() override { return kept = true; }
+    void rest() override { resting = true; }
+    NvidiaSettings look() {
+        std::lock_guard guard(lock_);
+        return has_;
+    }
+private:
+    std::mutex lock_;
+    NvidiaSettings has_ = madeUpNvidia().now;
+};
+
+static void nvidia() {
+    puts("NVIDIA's settings");
+    bool good = true;
+    for (int latency : {0, 1, 2}) for (int sync : {0, 1, 2, 3, 4}) for (int limit : {0, 60, 1000}) for (int textures : {-10, 0, 10, 20}) for (int filter : {0, 2, 16}) for (int cache : {0, 0x1400, -1}) {
+        const NvidiaGames g{latency, limit, limit / 10, sync, sync == 2, cache ? 1 : 5, latency, textures, filter, filter > 0, cache};
+        good &= gamesOf(numbersOf(g)) == g;
+    }
+    expect(good && gamesOf({}) == NvidiaGames{}, "what is chosen for games goes into the numbers of the driver and back, and without any it is as NVIDIA delivers it");
+    const NvidiaGames odd = gamesOf({{0x00A879CF, 0x12345678}, {0x007BA09E, 3}});
+    expect(odd.sync == -1 && odd.latency == -1 && !numbersOf(odd).contains(0x00A879CF) && !numbersOf(odd).contains(0x007BA09E), "what the menu has no name for is not written back");
+
+    FakeDriver driver;
+    std::atomic<int> news = 0;
+    const std::wstring screen = L"\\\\.\\DISPLAY1";
+    const ScreenMode usual{2560, 1440, 144}, other{1920, 1080, 144}, third{800, 600, 60};
+    Nvidia::patience = 600 * kMs;
+    {
+        Nvidia nv(driver, [&] { news++; });
+        const bool before = nv.state().known;
+        nv.look(screen);
+        expect(!before && until(2, [&] { return nv.state().known && news > 0; }) && nv.state().now == driver.look(), "the driver is asked on another thread, which tells when it knows");
+
+        driver.slow = 30;
+        bool followed = true;
+        for (int v = 0; v <= 100; v++) {
+            NvidiaSettings s = nv.state().now;
+            s.colors.vibrance = v;
+            nv.set(s);
+            followed &= nv.state().now.colors.vibrance == v;
+            Sleep(2);
+        }
+        expect(followed && until(2, [&] { return driver.look().colors.vibrance == 100; }) && driver.writes < 90, "while something is dragged the menu sees all 101 steps, the driver %d of them and the last one", driver.writes.load());
+
+        driver.slow = 100;
+        auto want = [&](const ScreenMode& mode) {
+            NvidiaSettings s = nv.state().now;
+            s.mode = mode;
+            nv.set(s);
+        };
+        auto trial = [&] { return nv.state().trial > 0; };
+        auto shows = [&](const ScreenMode& mode) { return until(3, [&] { return driver.look().mode == mode && nv.state().now.mode == mode && !nv.state().busy; }); };
+        want(other);
+        const bool busy = nv.state().busy && nv.changing(), tried = until(2, trial) && driver.look().mode == other;
+        expect(busy && tried && shows(usual) && !trial() && !driver.kept, "a new resolution goes again if nobody answers");
+        want(other);
+        until(2, trial);
+        nv.decide(true);
+        const bool kept = until(2, [&] { return driver.kept.load(); });
+        Sleep(800);
+        expect(kept && shows(other) && !trial(), "it stays if the user wants it to");
+        driver.kept = false;
+        want(third);
+        until(2, trial);
+        want(usual);
+        const bool next = until(2, [&] { return driver.look().mode == usual && !nv.state().busy; }) && trial();
+        nv.decide(false);
+        expect(next && shows(other) && !trial() && !driver.kept, "two of them one after the other: the answer is about both");
+        want(third);
+        until(2, trial);
+        want(other);
+        expect(shows(other) && !trial(), "whoever goes back needs no answer");
+        driver.stubborn = true;
+        want(usual);
+        const bool refused = until(2, [&] { return nv.refused(); });
+        expect(refused && !nv.refused() && shows(other) && !trial(), "what the driver refuses is told once, and the menu shows what there is");
+        driver.stubborn = driver.resting = false;
+        nv.rest();
+        expect(until(2, [&] { return driver.resting.load(); }), "when nobody looks nothing stays in memory");
+        nv.look(screen);
+        want(third);
+        until(2, trial);
+    }
+    expect(driver.look().mode == other, "the end of the program takes back what nobody has confirmed");
+    Nvidia::patience = 15 * kSecond;
+
+    // The real one goes every way but the last step, so that nothing changes on this computer. While somebody plays, the screen is not even asked.
+    NvidiaDriver& real = NvidiaDriver::real();
+    if (!real.there()) return void(puts("        this computer has no driver of NVIDIA"));
+    const std::wstring log = dataFolder() + L"\\overlay.log", here = deviceOf(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY));
+    const size_t lines = readAll(log).size();
+    NvidiaDriver::rehearsal = true;
+    const Ticks asked = now();
+    const NvidiaState first = real.read(here);
+    const double took = double(now() - asked) / kMs;
+    const NvidiaSettings& s = first.now;
+    auto tell = [](const NvidiaState& n) {
+        const auto& [mode, scaling, scaler, gsync, c, g] = n.now;
+        printf("        %zu resolutions, now %d x %d at %d Hz, scaling %d by %d%s\n", n.modes->size(), mode.width, mode.height, mode.hertz, scaling, scaler, n.canScale ? "" : " (fixed)");
+        printf("        G-SYNC %d%s, brightness %d, contrast %d, gamma %d%s, vibrance %d, hue %d%s\n", gsync, n.canSync ? "" : " (not offered)", c.brightness, c.contrast, c.gamma, n.canColor ? "" : " (fixed)", c.vibrance, c.hue, n.canVibrance ? "" : " (fixed)");
+        printf("        latency %d, limit %d and %d, V-Sync %d, triple %d, power %d, threads %d, textures %d, anisotropic %d, FXAA %d, cache %d\n", g.latency, g.limit, g.quietLimit, g.sync, g.triple, g.power, g.threads, g.textures, g.anisotropy, g.fxaa, g.cache);
+    };
+    tell(first);
+    expect(first.known && first.there && std::ranges::find(*first.modes, s.mode) != first.modes->end(), "the real driver answers after %.0f ms", took);
+    NvidiaSettings to = s;
+    to.games = {2, 100, 30, 4, true, 1, 2, 20, 16, true, 0x1400};
+    to.gsync = s.gsync ? 0 : 2;
+    if (first.canColor) to.colors.brightness = 110, to.colors.contrast = 90, to.colors.gamma = 150;
+    if (first.canVibrance) to.colors.vibrance = 70, to.colors.hue = 180;
+    if (!Graphics::gentle) to.mode = first.modes->back();
+    if (!Graphics::gentle && first.canScale) to.scaling = s.scaling == 1 ? 0 : 1, to.scaler = !s.scaler;
+    expect(real.write(here, s, to) && (Graphics::gentle || real.keep()), "it would take everything that the menu can ask for");
+    const NvidiaState last = real.read(here);
+    expect(last.now == s, "and nothing has really changed");
+    if (!(last.now == s)) tell(last);
+    real.rest();
+    NvidiaDriver::rehearsal = false;
+    if (failures) printf("%s", readAll(log).substr(lines).c_str());
 }
 
 // ---------------------------------------------------------------- the scissors
@@ -2897,6 +3675,115 @@ static void foreignClip(const std::wstring& path, int frames, const wchar_t* how
                                 L"-f lavfi -i \"aevalsrc='0.3*sin(2*PI*(200+150*t)*t)':s=44100\" -frames:v %d -t %f ", fps, size, frames, double(frames) / fps) + how + L" \"" + path + L"\"");
 }
 
+// ---------------------------------------------------------------- films that are saved by the player
+
+// A sum over every picture of a film, one line each.
+static std::vector<std::string> sums(const std::wstring& path) {
+    std::vector<std::string> list;
+    const std::string text = tool(L"ffmpeg.exe", L"-v error -i \"" + path + L"\" -map 0:v -fps_mode passthrough -f framemd5 -");
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        if (text[at] != '#') list.push_back(text.substr(text.rfind(' ', end) + 1, end - text.rfind(' ', end) - 1));
+        at = end + 1;
+    }
+    return list;
+}
+
+// Parts of a recording without encoding it again: every picture in its place, and those that were copied the same to the last bit.
+static void cutting(int c) {
+    printf("parts of a film, %s\n", kCodecs[c]);
+    const std::wstring from = scratch + textf(L"\\cut%d.mp4", c), stream = scratch + textf(L"\\cut%d.ivf", c), to = scratch + textf(L"\\cut%d-parts.mp4", c);
+    DeleteFileW(from.c_str());
+    numberedClip(from, c, 500);
+    // Without a key frame inside, across one, a single picture, and one that begins with a key frame and goes on to the end.
+    const std::vector<FilmPart> parts{{37, 100}, {130, 250}, {251, 252}, {360, 500}};
+    const Ticks begin = now();
+    bool done = false;
+    {
+        Handle file(CreateFileW(stream.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr));
+        FilmPipe pipe(file.get());
+        try {
+            done = cutFilm(from, parts, pipe);
+        } catch (const Failure& f) { expect(false, "%s %08lx", f.what.c_str(), f.code); }
+    }
+    expect(done, "324 pictures in %.0f ms, 174 of them made anew by an encoder that describes them like the recording", (now() - begin) / 1e4);
+    const std::string complaints = tool(L"ffmpeg.exe", (c == 1 ? L"-v warning -y -c:v hevc -i \"" : L"-v warning -y -i \"") + stream + L"\" -c copy " + (c == 1 ? L"-tag:v hvc1 " : L"") + L"\"" + to + L"\"", true);
+    expect(complaints.empty(), "ffmpeg takes the stream without a word %s", complaints.c_str());
+    const auto was = sums(from), is = sums(to);
+    std::vector<size_t> numbers_;
+    for (auto& part : parts) for (size_t n = part.first; n < part.end; n++) numbers_.push_back(n);
+    size_t same = 0, wrong = 0;
+    for (size_t i = 0; i < std::min(is.size(), numbers_.size()); i++) {
+        const size_t n = numbers_[i];
+        const bool copied = (n >= 240 && n < 250) || n >= 360;
+        if (is[i] == was[n]) same++;
+        else if (copied) wrong++;
+    }
+    expect(is.size() == numbers_.size() && was.size() == 500 && !wrong && same >= 150, "%zu pictures of %zu, %zu the same to the last bit, %zu copied ones are not", is.size(), numbers_.size(), same, wrong);
+    std::wstring chosen;
+    for (auto& part : parts) chosen += (chosen.empty() ? L"" : L"+") + textf(L"between(n,%zu,%zu)", part.first, part.end - 1);
+    const std::string likeness = tool(L"ffmpeg.exe", L"-v error -i \"" + from + L"\" -i \"" + to + L"\" -lavfi \"[0:v]select='" + chosen + L"',settb=1/120,setpts=N[a];[1:v]settb=1/120,setpts=N[b];[a][b]psnr=stats_file=-\" -f null -");
+    double worst = 99;
+    int compared = 0;
+    for (size_t at = 0; (at = likeness.find("psnr_y:", at)) != std::string::npos; at += 7, compared++) worst = std::min(worst, likeness.compare(at + 7, 3, "inf") ? atof(likeness.c_str() + at + 7) : 99.0);
+    expect(compared == (int)numbers_.size() && worst > 40, "the others look like those of the recording, the worst with %.1f dB", worst);
+    const std::string about = tool(L"ffprobe.exe", L"-v error -show_entries stream=codec_name,avg_frame_rate,r_frame_rate,nb_frames,duration,color_space,color_range -of compact=p=0 \"" + to + L"\"");
+    expect(about.find("avg_frame_rate=120/1") != std::string::npos && about.find("duration=2.700000") != std::string::npos, "%s", about.substr(0, about.find('\r')).c_str());
+}
+
+// For a person: how a film would be cut, and whether its encoder is known here.
+static void cutTry(const std::wstring& path, size_t first, size_t end) {
+    Handle file(CreateFileW((scratch + L"\\cut-try.ivf").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr));
+    FilmPipe pipe(file.get());
+    const Ticks begin = now();
+    const bool done = cutFilm(path, {{first, end}}, pipe);
+    printf("  %s in %.0f ms, %lld pictures\n", done ? "cut" : "not possible", (now() - begin) / 1e4, pipe.pictures());
+}
+
+// Raw pictures through the filter for YouTube, for a comparison with something else. Tells how long the card needs, too.
+static void enlargeFilm(const std::wstring& from, const std::wstring& to, Enlarger::Plan plan) {
+    Bench bench;
+    Enlarger enlarger(bench.device.Get(), plan);
+    const UINT W = plan.toWidth, H = plan.toHeight;
+    D3D11_TEXTURE2D_DESC desc{W, H, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    ComPtr<ID3D11Texture2D> picture, copy;
+    ComPtr<ID3D11RenderTargetView> luma, chroma;
+    check(bench.device->CreateTexture2D(&desc, nullptr, &picture), "NV12 texture");
+    D3D11_RENDER_TARGET_VIEW_DESC target{DXGI_FORMAT_R8_UNORM, D3D11_RTV_DIMENSION_TEXTURE2D};
+    check(bench.device->CreateRenderTargetView(picture.Get(), &target, &luma), "luma view");
+    target.Format = DXGI_FORMAT_R8G8_UNORM;
+    check(bench.device->CreateRenderTargetView(picture.Get(), &target, &chroma), "chroma view");
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    check(bench.device->CreateTexture2D(&desc, nullptr, &copy), "copy");
+    FILE *in = _wfsopen(from.c_str(), L"rb", _SH_DENYNO), *out = _wfsopen(to.c_str(), L"wb", _SH_DENYNO);
+    if (!in || !out) throw Failure{E_INVALIDARG, "files"};
+    Bytes data(size_t(plan.width) * plan.height * 3 / 2);
+    int n = 0;
+    while (fread(data.data(), 1, data.size(), in) == data.size()) {
+        enlarger.draw(data.data(), luma.Get(), chroma.Get());
+        bench.context->CopyResource(copy.Get(), picture.Get());
+        D3D11_MAPPED_SUBRESOURCE map;
+        check(bench.context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &map), "copy");
+        for (UINT y = 0; y < H * 3 / 2; y++) fwrite((const uint8_t*)map.pData + size_t(y) * map.RowPitch, 1, W, out);
+        bench.context->Unmap(copy.Get(), 0);
+        n++;
+    }
+    fclose(in);
+    fclose(out);
+    // The time that the card takes for one, measured over many.
+    const D3D11_QUERY_DESC question{D3D11_QUERY_EVENT, 0};
+    ComPtr<ID3D11Query> query;
+    bench.device->CreateQuery(&question, &query);
+    const Ticks begin = now();
+    for (int i = 0; i < 100; i++) enlarger.draw(data.data(), luma.Get(), chroma.Get());
+    bench.context->End(query.Get());
+    BOOL over = FALSE;
+    while (bench.context->GetData(query.Get(), &over, sizeof over, 0) == S_FALSE) std::this_thread::yield();
+    printf("  %d pictures, %.2f ms each\n", n, (now() - begin) / 1e4 / 100);
+}
+
 // What the menu does with a clip, without the menu.
 struct Viewer {
     Graphics graphics{false};
@@ -3007,12 +3894,13 @@ static std::vector<float> decoded(const std::wstring& path, int track, int chann
 
 // Goes to moments of a clip and looks whether exactly the right picture is there, and nothing else on the way.
 static void clipPictures(int c) {
-    const char* names[] = {"H.264", "HEVC", "AV1", "x264 with B-frames"};
+    const char* names[] = {"H.264", "HEVC", "AV1", "x264 with B-frames", "x265, where pictures behind a key frame are shown before it"};
     printf("clips: exact pictures, %s\n", names[c]);
     const std::wstring path = scratch + textf(L"\\clip-pictures%d.mp4", c);
     DeleteFileW(path.c_str());
-    const int fps = c == 3 ? 60 : 120, frames = c == 3 ? 400 : 700;
+    const int fps = c > 2 ? 60 : 120, frames = c == 4 ? 385 : c == 3 ? 400 : 700;
     if (c == 3) foreignClip(path, frames, L"-c:v libx264 -preset veryfast -bf 3 -g 90 -c:a aac");
+    else if (c == 4) foreignClip(path, frames, L"-c:v libx265 -preset ultrafast -x265-params log-level=error:open-gop=1 -bf 3 -g 24 -tag:v hvc1 -c:a aac");  // the last one is a key frame
     else numberedClip(path, c, frames);
     ClipPlayer::heard = [](int64_t, const float*, int, int) {};
     Viewer v;
@@ -3026,7 +3914,8 @@ static void clipPictures(int c) {
     for (int i = 0; i < rounds && wrong < 4; i++) {
         noise = noise * 1103515245 + 12345;
         // Far away, a little further, a little back, the edges.
-        const int at = i % 20 == 7 ? 0 : i % 20 == 8 ? frames - 1 : i % 4 == 1 ? std::min(frames - 1, (v.seen.empty() ? 0 : v.seen.back()) + int(noise >> 16) % 12) : i % 4 == 2 ? std::max(0, (v.seen.empty() ? 0 : v.seen.back()) - int(noise >> 16) % 12) : int(noise >> 8) % frames;
+        int at = i % 20 == 7 ? 0 : i % 20 == 8 ? frames - 1 : i % 4 == 1 ? std::min(frames - 1, (v.seen.empty() ? 0 : v.seen.back()) + int(noise >> 16) % 12) : i % 4 == 2 ? std::max(0, (v.seen.empty() ? 0 : v.seen.back()) - int(noise >> 16) % 12) : int(noise >> 8) % frames;
+        if (c == 4 && i % 4 == 3) at -= at % 24;  // the key frames themselves
         v.look();
         v.seen.clear();
         const int before = v.look();
@@ -3069,7 +3958,7 @@ static void clipPictures(int c) {
     }
     expect(v.seen.size() >= 18 && v.seen.front() == frames / 3 && std::is_sorted(v.seen.begin(), v.seen.end()), "dragging slowly over 20 pictures shows %zu of them", v.seen.size());
     // The colours, against a file whose colours are known.
-    if (c == 3) return;
+    if (c > 2) return;
     const uint32_t palette[] = {0xFF000000, 0xFFFFFFFF, 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFF808080, 0xFFE0A070, 0xFF205090};
     const std::wstring colours = scratch + textf(L"\\colors%d.mp4", c);
     if (GetFileAttributesW(colours.c_str()) == INVALID_FILE_ATTRIBUTES) return;
@@ -3293,6 +4182,212 @@ static void clipPlaying(int c) {
     listen("without the voice", 1, false);
 }
 
+// Plays only parts of a clip. One has to follow the other without a pause, and nothing of the rest may be seen or heard.
+static void clipParts(int c, const std::wstring& real) {
+    const char* names[] = {"H.264", "HEVC", "AV1", "x264 with B-frames", "a real clip"};
+    printf("clips: parts, %s\n", names[c]);
+    const bool other = c == 3;
+    const std::wstring path = c == 4 ? real : scratch + textf(L"\\clip-parts%d.mp4", c);
+    const int fps = other ? 60 : 120, frames = other ? 560 : 1100, rate = other ? 44100 : 48000;
+    if (c < 4) DeleteFileW(path.c_str());
+    if (other) foreignClip(path, frames, L"-c:v libx264 -preset veryfast -bf 3 -g 90 -c:a aac -b:a 192k");
+    else if (c < 4) numberedClip(path, c, frames);
+    struct Heard { int64_t at; std::vector<float> data; };
+    std::mutex lock;
+    std::vector<Heard> sound;
+    int channels = 2;
+    ClipPlayer::heard = [&](int64_t at, const float* data, int n, int many) {
+        std::lock_guard guard(lock);
+        channels = many;
+        sound.push_back({at, std::vector<float>(data, data + size_t(n) * many)});
+    };
+    using Parts = std::vector<std::pair<int, int>>;
+    auto timeOf = [&](double picture) { return Ticks(std::llround(picture * 1e6 / fps)) * 10; };  // the player counts in microseconds
+    auto spans = [&](const Parts& parts) {
+        std::vector<ClipPlayer::Span> made;
+        for (auto& p : parts) made.push_back({timeOf(p.first), timeOf(p.second)});
+        return made;
+    };
+    auto inside = [](const Parts& parts, int picture) { return std::ranges::any_of(parts, [&](auto& p) { return picture >= p.first && picture < p.second; }); };
+    auto played = [&](const Parts& parts, Ticks place) {
+        double sum = 0;
+        for (auto& p : parts) sum += std::clamp(double(place) * fps / kSecond, double(p.first), double(p.second)) - p.first;
+        return Ticks(sum * kSecond / fps);
+    };
+    Viewer v;
+    // Plays from here to the end and looks at every picture.
+    auto watch = [&](const char* what, const Parts& parts, int from, double joints = 3.5) {
+        Alarm alarm;
+        int all = 0, looks = 0, off = 0, foreign = 0, unreadable = 0, seen = 0, before = -1;
+        for (auto& p : parts) all += std::max(0, p.second - std::max(from, p.first));
+        Ticks started = 0, last = 0, change = 0;
+        double jumps = 0, longest = 0, worst = 0;
+        const Ticks begin = played(parts, timeOf(from));
+        v.clip.play(true);
+        const Ticks asked = now();
+        while (now() - asked < 30 * kSecond) {
+            const Ticks at = now();
+            const auto s = v.clip.status(at);
+            int is;
+            if (c == 4) {
+                v.clip.picture(v.graphics, at);
+                v.clip.drawn();
+                is = int(double(v.clip.shown()) * fps / kSecond + .5);
+            } else is = v.look(at);
+            const Ticks place = played(parts, s.position);
+            if (place > begin && !started) started = at - place;
+            if (started) {
+                if (s.playing) jumps = std::max(jumps, std::fabs(double(at - started - place)) / kMs);
+                looks++;
+                if (is < 0) unreadable++;
+                else {
+                    if (!inside(parts, is) && foreign++ < 5) printf("        picture %d is seen\n", is);
+                    const int due = std::min(int(double(s.position) * fps / kSecond + 1e-4), parts.back().second - 1);
+                    if (is != due) off++, worst = std::max(worst, std::fabs(double(played(parts, timeOf(is)) - played(parts, timeOf(due)))) * fps / kSecond);
+                    if (is != before) {
+                        seen++;
+                        // How long the last picture of a part stays.
+                        if (before >= 0 && is != before + 1 && change) longest = std::max(longest, double(at - change) / kMs);
+                        before = is, change = at;
+                    }
+                }
+                last = at;
+            }
+            if (!s.playing) break;
+            alarm.sleepUntil(now() + kMs);
+        }
+        const double took = double(last - started - begin) / kSecond, right = double(all) / fps;
+        expect(!foreign && !unreadable && off <= looks / 25 && worst <= joints && before == parts.back().second - 1, "%s: %d of %d pictures seen, %d of others, %d of %d looks at another one than the clock says, %.0f pictures away at most, the last one is %d",
+               what, seen, all, foreign, off, looks, worst, before);
+        expect(std::fabs(took - right) < 0.06 && jumps < 45 && longest < 1000. * (joints + 1) / fps + 8, "    %.3f s of %.3f s, the clock is %.1f ms off at most, at a joint a picture stays for %.0f ms at most", took, right, jumps, longest);
+    };
+    // The sound of the parts, one after the other.
+    auto listen = [&](const Parts& parts, int track) {
+        std::lock_guard guard(lock);
+        auto right = decoded(path, track, channels);
+        int64_t compared = 0, gaps = 0, next = sound.empty() ? 0 : sound[0].at, first = next, all = 0;
+        double worst = 0;
+        std::vector<std::array<int64_t, 3>> list;
+        for (auto& p : parts) {
+            const int64_t n = std::llround(double(p.second) * rate / fps) - std::llround(double(p.first) * rate / fps);
+            list.push_back({all, all + n, std::llround(double(p.first) * rate / fps)});
+            all += n;
+        }
+        for (auto& h : sound) {
+            gaps += h.at != next;
+            next = h.at + int64_t(h.data.size()) / channels;
+            for (int64_t i = h.at; i < next; i++)
+                for (auto& l : list) {
+                    // Near the joints it fades, and where a part begins the number of the sample can be rounded either way.
+                    if (i < l[0] + rate / 250 + 2 || i >= l[1] - rate / 250 - 2) continue;
+                    double least = 1;
+                    for (int64_t by = -1; by <= 1; by++) {
+                        const int64_t at = (i - l[0] + l[2] + by) * channels;
+                        if (at < 0 || at >= int64_t(right.size()) - 2048 * channels) { least = 0; break; }
+                        least = std::min(least, std::fabs(double(h.data[size_t((i - h.at) * channels)]) - right[size_t(at)]));
+                    }
+                    worst = std::max(worst, least);
+                    compared++;
+                }
+        }
+        expect(!gaps && compared > all * 8 / 10 && worst < 0.01 && first < rate / fps, "    its sound: %.2f s of %.2f s compared, %lld gaps, differs by %.5f at most", double(compared) / rate, double(all) / rate, gaps, worst);
+        sound.clear();
+    };
+
+    if (c == 4) {
+        // Nobody knows its pictures, but when they come.
+        v.clip.open(path, false, v.graphics, 0, false);
+        until(5, [&] { return v.clip.status().state != ClipPlayer::Status::Opening; });
+        const auto s = v.clip.status();
+        const int count = int(double(s.length) * fps / kSecond);
+        printf("  %d x %d, %.1f s\n", s.width, s.height, double(s.length) / kSecond);
+        const Parts parts = {{count / 10 + 113, count / 10 + 250}, {count / 3 + 119, count / 3 + 260}, {count / 3 + 379, count / 3 + 500}, {count - 300, count - 101}};
+        v.clip.follow(spans(parts));
+        v.clip.seek(timeOf(parts[0].first + .5));
+        Sleep(600);
+        return watch("four parts", parts, parts[0].first);
+    }
+    const Parts parts = other ? Parts{{37, 100}, {190, 251}, {252, 253}, {300, 380}, {479, frames}} : Parts{{37, 100}, {230, 351}, {352, 353}, {700, 820}, {959, frames}};
+    v.clip.open(path, false, v.graphics, timeOf(37.5), false);
+    v.clip.follow(spans(parts));             // before anybody knows what is in the file
+    const bool there = until(5, [&] { return v.look() == 37; });
+    expect(there, "opens at a picture: %d", v.look());
+    Sleep(300);
+    {
+        std::lock_guard guard(lock);
+        sound.clear();
+    }
+    watch("five parts", parts, 37);
+    listen(parts, 0);
+    const auto s = v.clip.status();
+    expect(s.position == s.length || std::llabs(s.position - timeOf(frames)) < 20 * kMs, "it stands at the end: %.3f s", double(s.position) / kSecond);
+    // Standing still, every picture can be looked at, also what was taken out and across the ends.
+    v.clip.play(false);
+    int wrong = 0, tried = 0;
+    double slowest = 0;
+    for (int n : {100, 99, 98, 99, 100, 101, 102, 229, 230, 231, 351, 352, 353, 0, 36, 37, 38, frames - 1, frames - 2, 450, 449, 251, 252, 253}) {
+        const Ticks begin = now();
+        v.clip.seek(timeOf(n + .5));
+        if (!until(2, [&] { return v.look() == n; })) wrong++, printf("        asked for %d, got %d\n", n, v.look());
+        slowest = std::max(slowest, double(now() - begin) / kMs);
+        tried++;
+    }
+    expect(!wrong, "%d pictures asked for, %d wrong, %.0f ms at most", tried, wrong, slowest);
+    // From a place that was taken out it goes on with the next part, from the end with the first one.
+    v.clip.seek(timeOf(150.5));
+    until(1, [&] { return v.look() == 150; });
+    v.clip.play(true);
+    int come = -1;
+    until(1, [&] { return (come = v.look()) != 150; });
+    expect(come >= parts[1].first && come < parts[1].first + 12, "from between two parts it plays on with the next: %d", come);
+    v.clip.seek(timeOf(frames));
+    until(1, [&] { return !v.clip.status().playing; });
+    v.look();
+    v.clip.play(true);
+    until(1, [&] { return (come = v.look()) != frames - 1; });
+    expect(come >= 37 && come < 60, "and from the end with the first: %d", come);
+    // The parts change while it plays.
+    const Parts fewer = {{40, 90}, {parts[3].first, parts[3].second}};
+    until(1, [&] { return v.look() >= 60; });
+    v.clip.follow(spans(fewer));
+    Sleep(60);
+    watch("others while it plays", fewer, std::max(60, v.look()), 4);
+    v.clip.follow({});
+    v.clip.seek(timeOf(frames - 60.5));
+    v.clip.play(true);
+    watch("and all of it again", {{0, frames}}, frames - 60, 4);
+    // Everything at once.
+    uint32_t noise = 78;
+    int steps = 0;
+    for (const Ticks begin = now(); now() - begin < 5 * kSecond; steps++) {
+        noise = noise * 1103515245 + 12345;
+        const uint32_t dice = noise >> 16;
+        if (dice % 5 == 0) v.clip.seek(timeOf(dice % frames), dice % 2);
+        else if (dice % 5 == 1) v.clip.play(dice % 2);
+        else if (dice % 5 == 2) {
+            Parts made;
+            for (int at = dice % 90, k = 0; k < int(dice % 7) && at < frames; k++) made.push_back({at, at + 1 + (dice >> k) % 80}), at = made.back().second + (dice >> (k + 3)) % 200;
+            v.clip.follow(spans(made));
+        }
+        if (dice % 7) v.look();
+        Sleep(dice % 30);
+    }
+    v.clip.play(false);
+    v.clip.follow(spans(parts));
+    v.clip.seek(timeOf(321.5));
+    const bool found = until(3, [&] { return v.look() == 321; });
+    expect(found, "%d orders in 5 s, then still the right picture: %d", steps, v.look());
+    v.clip.seek(timeOf(37.5));
+    until(3, [&] { return v.look() == 37; });
+    Sleep(300);
+    {
+        std::lock_guard guard(lock);
+        sound.clear();
+    }
+    watch("and the right parts", parts, 37);
+    listen(parts, 0);
+}
+
 // Broken files, files that go away, impatient users.
 static void clipTrouble() {
     puts("clips: trouble");
@@ -3452,7 +4547,6 @@ static void start(int fps) {
     s.fps = fps;
     s.replaySeconds = 30;
     s.replay = true;
-    s.gameFolders = false;
     std::mutex lock;
     std::vector<EngineEvent> saved;
     Engine engine([&](const EngineEvent& e) {
@@ -3480,7 +4574,7 @@ static void start(int fps) {
     expect(worst < 30, "the first picture is at most %.1f ms after the key", worst);
     expect(off < 2000.0 / fps + 3, "the length is off by at most %.1f ms", off);
     engine.shutdown();
-    RemoveDirectoryW(s.folder.c_str());
+    removeFolders(s.folder);
 }
 
 // The replay runs whenever it is on. What it saves is named after the game that was played meanwhile.
@@ -3498,8 +4592,11 @@ static void follow() {
     };
     Settings s;
     s.folder = scratch + L"\\follow-clips";
-    s.fps = 60;
+    s.fps = 0;  // as many as the monitor can show, so that some of them repeat the one before
+    s.height = 720;
+    const double each = listMonitors().empty() ? 60 : listMonitors()[0].refresh;
     s.replaySeconds = 30;
+    s.pointer = false;  // somebody may move the mouse meanwhile, and each move makes a picture
     std::atomic<int> images = 0, words = 0;
     Engine engine([&](const EngineEvent& e) {
         std::lock_guard guard(lock);
@@ -3520,6 +4617,15 @@ static void follow() {
     engine.saveReplay();
     engine.saveReplay();
     expect(until(5, [&] { return count(EngineEvent::ReplaySaved) == 1; }), "it saves");
+    // Programs that edit films count the pictures of a whole clip. One with gaps in it came up as 90 instead of 120 fps in Adobe's.
+    auto timesOf = [](const std::wstring& path) { return numbers(tool(L"ffprobe.exe", L"-v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 \"" + path + L"\"")); };
+    auto widest = [](const std::vector<double>& times) {
+        double gap = 0;
+        for (size_t i = 1; i < times.size(); i++) gap = std::max(gap, 1000 * (times[i] - times[i - 1]));
+        return gap;
+    };
+    const auto calm = timesOf(last().path);
+    expect(calm.size() > each && widest(calm) < 1100 / each, "pictures of the desktop follow each other evenly: %zu, %.1f ms apart at most", calm.size(), widest(calm));
     auto clip = last();
     expect(clip.path.find(L"\\follow-clips\\Desktop\\Desktop ") != std::wstring::npos, "into the folder of the desktop");
     expect(clip.milliseconds > 1300 && std::fabs(clip.milliseconds / 1000.0 - kept) < 0.8, "%.2f s, %.2f s were in memory", clip.milliseconds / 1000.0, kept);
@@ -3529,13 +4635,23 @@ static void follow() {
     engine.setGame(game);
     Sleep(1200);  // a second press within a second would be taken for a slip
     expect(count(EngineEvent::ReplaySaved) == 1, "a key hit twice makes one clip");
-    game.running = game.inFront = false;
+    game.inFront = false;
+    engine.setGame(game);
+    Sleep(1200);
+    game.running = false;
     engine.setGame(game);
     Sleep(200);
     const double before = engine.status().replaySeconds;
     engine.saveReplay();
     expect(until(4, [&] { return count(EngineEvent::ReplaySaved) == 2; }) && last().path.find(L"\\follow-clips\\Some Game\\Some Game ") != std::wstring::npos, "right after a game the clip still belongs to it");
+    const auto times = timesOf(last().path);
+    const double end = last().milliseconds / 1000.0;
+    auto within = [&](double from, double to) { return (int)std::ranges::count_if(times, [&](double t) { return t >= end - from && t < end - to; }); };
+    const int played = within(2.5, 1.5), behind = within(1.3, 0.3);
+    expect(std::abs(played - each) < 3 && std::abs(behind - each) < 3, "a second of the game has %d pictures in front and %d behind another window", played, behind);
+    expect(widest(times) < 1100 / each, "and nowhere in between is a gap: %.1f ms at most", widest(times));
     DeleteFileW(last().path.c_str());
+    images = words = 0;
     expect(before > kept + 1, "the replay went on meanwhile: %.2f s", before);
     engine.watchScreen(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY));
     Sleep(1500);
@@ -3562,7 +4678,7 @@ static void follow() {
     expect(until(3, [&] { return images + words > 5; }), "and the statistics get it back");
     expect(count(EngineEvent::Problem) == 0, "no problems");
     engine.shutdown();
-    for (auto name : {L"\\Some Game", L"\\Desktop", L""}) RemoveDirectoryW((s.folder + name).c_str());
+    removeFolders(s.folder);
 }
 
 // Single pictures of the screen, with and without a running session. What is on them stays unknown, but it must not be black.
@@ -3580,24 +4696,42 @@ static void shots() {
     };
     for (int i = 0; i < 4; i++) take([&] { return captureOnce(monitor, i % 2); });
     expect(worst < 0.97, "without a session: %.1f %% black at most, %.0f ms at most", 100 * worst, slowest);
-    // With a card that cannot be asked directly. Something may move on the screen between the two.
-    double other = 1, old = 0;
+    // With a card that cannot be asked directly. Something may move on the screen between the two. If all of it does, as in a
+    // game, then so it does between two pictures of the same way, and only large parts can be compared.
+    double other = 1, itself = 1, large = 255, old = 0;
     for (int i = 0; i < 6 && other > 0.001; i++) {
         const Picture one = captureOnce(monitor, false);
         const Ticks begin = now();
         const Picture two = copyScreen(monitor, false);
         old = double(now() - begin) / kMs;
-        size_t n = 0;
-        if (one.width != two.width || one.height != two.height || one.pixels.size() != two.pixels.size()) break;
-        for (size_t p = 0; p < one.pixels.size(); p++) n += ((one.pixels[p] ^ two.pixels[p]) & 0xFFFFFF) != 0;
-        other = std::min(other, double(n) / one.pixels.size());
+        const Picture three = captureOnce(monitor, false);
+        if (one.width != two.width || one.height != two.height || one.pixels.size() != two.pixels.size() || three.pixels.size() != one.pixels.size()) break;
+        auto differ = [&](const Picture& a, const Picture& b) {
+            size_t n = 0;
+            for (size_t p = 0; p < a.pixels.size(); p++) n += ((a.pixels[p] ^ b.pixels[p]) & 0xFFFFFF) != 0;
+            return double(n) / a.pixels.size();
+        };
+        other = std::min(other, differ(one, two));
+        itself = std::min(itself, differ(one, three));
+        // The means of 16 x 9 fields.
+        std::vector<double> sums[2] = {std::vector<double>(144), std::vector<double>(144)};
+        for (int y = 0; y < one.height; y++)
+            for (int x = 0; x < one.width; x++)
+                for (int k = 0; k < 2; k++) {
+                    const uint32_t v = (k ? two : one).pixels[size_t(y) * one.width + x];
+                    sums[k][size_t(y * 9 / one.height) * 16 + x * 16 / one.width] += ((v >> 16 & 255) + (v >> 8 & 255) + (v & 255)) / 3.0;
+                }
+        double off = 0;
+        for (int f = 0; f < 144; f++) off += std::abs(sums[0][f] - sums[1][f]) / (one.pixels.size() / 144.0) / 144;
+        large = std::min(large, off);
     }
-    expect(other < 0.02, "the old way shows the same but for %.2f %%, after %.0f ms", 100 * other, old);
+    if (itself < 0.02) expect(other < 0.02, "the old way shows the same but for %.2f %%, after %.0f ms", 100 * other, old);
+    else expect(large < 12, "the screen moves, and the old way shows the same in large: %.1f of 255 apart, after %.0f ms", large, old);
     take([&] { return copyScreen(monitor, true); });
     worst = slowest = 0;
     Settings s;
     s.folder = scratch + L"\\shots-clips";
-    s.gameFolders = s.microphone = false;
+    s.microphone = false;
     s.replay = true;
     s.replaySeconds = 15;
     std::mutex lock;
@@ -3638,7 +4772,7 @@ static void shots() {
     }
     expect(there && worst < 0.97, "%zu screenshots, %.1f %% black at most", files.size(), 100 * worst);
     engine.shutdown();
-    RemoveDirectoryW(s.folder.c_str());
+    removeFolders(s.folder);
 }
 
 // FPS where no game runs: this computer as it is right now. Needs no permission.
@@ -3727,9 +4861,10 @@ struct Hand {
     const RECT r;
     const float scale;
     Desk desk;                               // is always where the real one is
-    Hand(HWND window, const Settings& s) : window(window), r(areaOf(window)), scale(Panel::scale(float(r.right - r.left), float(r.bottom - r.top), s.panelScale)),
-                                           desk((r.right - r.left) / scale, (r.bottom - r.top) / scale, scale) {
+    Hand(HWND window, const Settings& s, bool nvidia = false) : window(window), r(areaOf(window)), scale(Panel::scale(float(r.right - r.left), float(r.bottom - r.top), s.panelScale)),
+                                                                desk((r.right - r.left) / scale, (r.bottom - r.top) / scale, scale) {
         desk.host.now = s;
+        desk.host.shown.nvidia.there = nvidia;
         again();
     }
     static RECT areaOf(HWND h) {
@@ -3755,9 +4890,10 @@ struct Hand {
     }
     void key(int code, int modifiers = 0) const {
         // Windows knows for every thread which keys are down. The two share that for a moment, and nobody else hears of it.
+        // Somebody who plays meanwhile may hold Shift, and that is not meant here.
         const DWORD here = GetCurrentThreadId(), there = GetWindowThreadProcessId(window, nullptr);
         BYTE before[256], held[256];
-        const bool shared = modifiers && AttachThreadInput(here, there, TRUE) && GetKeyboardState(before);
+        const bool shared = AttachThreadInput(here, there, TRUE) && GetKeyboardState(before);
         if (shared) {
             memcpy(held, before, sizeof held);
             for (auto [modifier, which] : {std::pair{MOD_ALT, VK_MENU}, {MOD_CONTROL, VK_CONTROL}, {MOD_SHIFT, VK_SHIFT}, {MOD_WIN, VK_LWIN}}) held[which] = modifiers & modifier ? 0x80 : 0;
@@ -4002,7 +5138,7 @@ static void foreign() {
     DeleteFileW(log.c_str());
     Settings s;
     s.folder = clips;
-    s.gameFolders = s.autostart = false;
+    s.autostart = false;
     s.stats = true;
     s.save();
     std::mutex lock;
@@ -4020,29 +5156,31 @@ static void foreign() {
     expect(until(5, [&] { return w = OwnWindows::look(), w.main != nullptr; }), "it starts");
     auto hotkey = [&](int key) { PostMessageW(w.main, WM_HOTKEY, key, 0); };
     auto told = [&](const char* text) { return until(4, [&] { return readAll(log).find(text) != std::string::npos; }); };
+    // How much of a piece of this size is black. The best place is the one with the most to see, because a desktop may be black, too.
+    auto dark = [](const Picture& p, int left, int top) {
+        int n = 0;
+        for (int y = top; y < top + 200; y++) for (int x = left; x < left + 320; x++) n += !(p.pixels[size_t(y) * p.width + x] & 0xFFFFFF);
+        return n / 64000.0;
+    };
+    const Picture all = copyScreen(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), false);
+    double least = 2;
+    int left = 0, top = 0;
+    for (int y = 100; y + 200 <= all.height; y += 100) for (int x = 100; x + 320 <= all.width; x += 160)
+        if (const double one = dark(all, x, y); one < least) least = one, left = x, top = y;
     hotkey(kSnipKey);
     const bool still = told("scissors: a picture of the screen");
     Sleep(400);
     w = OwnWindows::look();
     if (w.panel) {
-        for (auto [message, x, y] : {std::tuple{WM_MOUSEMOVE, 100, 100}, {WM_LBUTTONDOWN, 100, 100}, {WM_MOUSEMOVE, 300, 200}, {WM_LBUTTONUP, 419, 299}}) PostMessageW(w.panel, message, 0, MAKELPARAM(x, y)), Sleep(100);
+        for (auto [message, x, y] : {std::tuple{WM_MOUSEMOVE, 0, 0}, {WM_LBUTTONDOWN, 0, 0}, {WM_MOUSEMOVE, 200, 100}, {WM_LBUTTONUP, 319, 199}}) PostMessageW(w.panel, message, 0, MAKELPARAM(left + x, top + y)), Sleep(100);
     }
     const bool cut = until(3, [&] { std::lock_guard guard(lock); return pieces.size() == 1 && pieces[0].width == 320 && pieces[0].height == 200; });
-    double dark = 1;
-    if (cut) dark = double(std::ranges::count_if(pieces[0].pixels, [](uint32_t v) { return !(v & 0xFFFFFF); })) / pieces[0].pixels.size();
-    expect(still && w.panel && cut && dark < 0.999, "the scissors work, %.0f %% black", 100 * dark);
+    const double got = cut ? dark(pieces[0], 0, 0) : 2;
+    expect(still && w.panel && cut && std::abs(got - least) < 0.1, "the scissors work: %.0f %% black, on the screen it is %.0f %%", 100 * got, 100 * least);
     hotkey(kSnipKey);
     Sleep(400);
     hotkey(kShotKey);
-    std::wstring shot;
-    expect(until(5, [&] {
-        WIN32_FIND_DATAW data;
-        HANDLE search = FindFirstFileW((clips + L"\\*.png").c_str(), &data);
-        if (search == INVALID_HANDLE_VALUE) return false;
-        shot = clips + L"\\" + data.cFileName;
-        FindClose(search);
-        return true;
-    }), "a screenshot works, too");
+    expect(until(5, [&] { return !filesIn(clips, L".png").empty(); }), "a screenshot works, too");
     hotkey(kRecordKey);
     hotkey(kReplayKey);
     expect(told("recording did not start: the monitor is not connected to an NVIDIA card") && told("replay did not start: the monitor is not connected to an NVIDIA card"), "recording tells why it does not");
@@ -4058,29 +5196,20 @@ static void foreign() {
     running.join();
     if (failures) printf("%s", readAll(log).c_str());
     Sleep(200);
-    DeleteFileW(shot.c_str());  // it shows the real screen
-    RemoveDirectoryW(clips.c_str());
+    for (auto& f : filesIn(clips, L".png")) DeleteFileW(f.c_str());  // they show the real screen
+    removeFolders(clips);
 }
 
 static void program() {
     puts("the whole program, unseen");
     const std::wstring clips = scratch + L"\\app-clips", log = dataFolder() + L"\\overlay.log";
-    auto found = [&](const wchar_t* end) {
-        std::vector<std::wstring> list;
-        WIN32_FIND_DATAW data;
-        HANDLE search = FindFirstFileW((clips + L"\\*" + end).c_str(), &data);
-        if (search == INVALID_HANDLE_VALUE) return list;
-        do list.push_back(clips + L"\\" + data.cFileName);
-        while (FindNextFileW(search, &data));
-        FindClose(search);
-        return list;
-    };
+    auto found = [&](const wchar_t* end) { return filesIn(clips, end); };
     auto clean = [&] { for (auto end : {L".mp4", L".png"}) for (auto& f : found(end)) DeleteFileW(f.c_str()); };
     clean();
     DeleteFileW(log.c_str());
     Settings s;
     s.folder = clips;
-    s.gameFolders = s.autostart = false;
+    s.autostart = false;
     s.replaySeconds = 30;
     s.save();
     auto saved = [] {
@@ -4092,17 +5221,18 @@ static void program() {
     std::atomic<int> code = -1;
     std::mutex lock;
     std::vector<Picture> pieces;             // what would have gone to the clipboard
+    FakeDriver driver;
     std::thread running([&] {
         OleInitialize(nullptr);
         code = runApp(GetModuleHandleW(nullptr), {.quiet = true, .clipboard = [&](const Picture& picture, const Bytes& png) {
             std::lock_guard guard(lock);
             if (!png.empty()) pieces.push_back(picture);
-        }});
+        }, .nvidia = &driver});
         OleUninitialize();
     });
     OwnWindows w;
     expect(until(5, [&] { return w = OwnWindows::look(), w.main && w.panel; }), "it starts and prepares the menu");
-    Hand hand(w.panel, s);
+    Hand hand(w.panel, s, true);
     const RECT r = hand.r;
     const float scale = hand.scale;
     auto mouse = [&](UINT message, float x, float y) { hand.mouse(message, x, y); };
@@ -4155,9 +5285,8 @@ static void program() {
     hand.key(VK_SPACE);
     expect(again, "and the clip goes on when it is asked to");
     click("tab", (uint32_t)Panel::Page::Capture);
-    click("shot");
-    expect(until(5, [&] { return found(L".png").size() == 1; }), "the button takes a screenshot");
-    open();
+    hotkey(kShotKey);
+    expect(until(5, [&] { return found(L".png").size() == 1; }), "a key takes a screenshot of the menu, which stays");
 
     // The scissors. A second pair tells where the symbols are.
     auto cut = [&](int left, int top, int right, int bottom) {
@@ -4172,7 +5301,7 @@ static void program() {
             return pieces.size() == count && pieces.back().width == width && pieces.back().height == height;
         });
     };
-    click("snip");
+    hotkey(kSnipKey);
     hand.again();
     Sleep(700);
     cut(200, 150, 599, 449);
@@ -4184,7 +5313,7 @@ static void program() {
     hotkey(kSnipKey);
     Sleep(700);
     cut(599, 449, 200, 150);
-    expect(arrived(3, 400, 300), "the key opens them, too");
+    expect(arrived(3, 400, 300), "from the lower corner to the upper one, too");
     {
         struct Host : SnipHost {
             Settings now;
@@ -4241,11 +5370,32 @@ static void program() {
 
     click("tab", (uint32_t)Panel::Page::Settings);
     click("fps");
-    click("list", 1);
-    expect(until(2, [&] { return saved().fps == 60; }), "a click changes the settings file");
+    for (int one : {int('7'), int('2'), VK_RETURN}) hand.key(one), hand.desk.panel.key(one, 0), hand.desk.draw(2);
+    expect(until(2, [&] { return saved().fps == 72; }), "a number that is typed in gets into the settings file");
     click("page", (uint32_t)Panel::Tab::Menu);
     click("panel.captured");
     expect(until(2, [&] { return !saved().panelCaptured && !captured(w.panel); }), "the menu can be hidden from screenshots");
+    // Another resolution. Windows tells the program while it is changing, the menu closes, comes back and asks.
+    driver.changed = [window = w.main] { SendMessageTimeoutW(window, WM_DISPLAYCHANGE, 32, MAKELPARAM(1920, 1080), SMTO_NORMAL, 3000, nullptr); };
+    auto resize = [&](uint32_t line, const char* answer) {
+        click("nv.size");
+        click("list", line);
+        Sleep(1200);
+        hand.desk.host.shown.nvidia.trial = 15;
+        hand.again();
+        click(answer);
+        hand.desk.host.shown.nvidia.trial = 0;
+        Sleep(1000);  // the way back closes the menu, too
+        hand.again();
+        return driver.look().mode;
+    };
+    click("tab", (uint32_t)Panel::Page::Nvidia);
+    Sleep(300);
+    expect(resize(1, "nv.keep") == ScreenMode{1920, 1080, 144} && driver.kept, "the menu comes back after a change of the resolution, which can be kept");
+    hand.desk.host.shown.nvidia.now.mode = driver.look().mode;
+    driver.kept = false;
+    expect(resize(0, "nv.undo") == ScreenMode{1920, 1080, 144} && !driver.kept, "or not");
+    driver.changed = {};
     // While the menu is being drawn a click may change the statistics, and both use the same drawing tools.
     hotkey(kStatsKey);
     Sleep(300);
@@ -4325,7 +5475,7 @@ static void program() {
     expect(good, "the log has no complaints");
     if (!good || failures) printf("%s", text.c_str());
     clean();  // they show the real screen
-    RemoveDirectoryW(clips.c_str());
+    removeFolders(clips);
 }
 
 // Symbols of Windows by their hexadecimal numbers, to choose from.
@@ -4555,6 +5705,28 @@ static void picturePanel(int height) {
     away();
     shoot(L"interface-line", 40, true);
     host.now.statsLayout = Settings::Vertical;
+    const wchar_t* cards[] = {L"nvidia-display", L"nvidia-color", L"nvidia-games"};
+    for (int i = 0; i < (int)Panel::Card::Count; i++) {
+        d.open(Panel::Page::Nvidia, i);
+        away();
+        shoot(cards[i]);
+    }
+    for (auto& gear : kGears) {
+        if (gear.page != Panel::Page::Nvidia) continue;
+        d.open(gear.page, gear.chapter);
+        d.click(gear.name);
+        away();
+        shoot(wide(gear.name).c_str(), 40, true);
+    }
+    d.open(Panel::Page::Nvidia);
+    d.click("nv.size");
+    shoot(L"nvidia-sizes");
+    d.panel.key(VK_ESCAPE, 0);
+    host.shown.nvidia.trial = 12;
+    d.draw(2);
+    rest(d.panel.place("nv.gsync"));
+    shoot(L"nvidia-trial", 60);
+    host.shown.nvidia.trial = 0;
     const wchar_t* tabs[] = {L"video", L"keys", L"files", L"menu"};
     host.shown.taken[kShotKey] = true;
     for (int i = 0; i < (int)Panel::Tab::Count; i++) {
@@ -4574,12 +5746,57 @@ static void picturePanel(int height) {
     host.shown.taken[kSnipKey] = host.shown.explorers[kSnipKey] = false;
     d.panel.opened(Panel::Page::Settings, Panel::Tab::Video);
     d.draw(2);
-    d.click("rate.more");
-    shoot(L"video-rate", 40, true);
-    d.click("fps");
-    rest(d.panel.place("list", 2));
-    shoot(L"video-list");
+    d.click("rate.mode");
+    rest(d.panel.place("list", 1));
+    shoot(L"video-rate");
     d.panel.key(VK_ESCAPE, 0);
+    d.draw(20);
+    d.click("height");
+    away();
+    shoot(L"video-sizes");
+    d.panel.key(VK_ESCAPE, 0);
+    d.draw(20);
+    d.click("fps");
+    away();
+    shoot(L"video-fps");
+    d.panel.key('6', 0);
+    shoot(L"video-fps-typed");
+    d.panel.key(VK_ESCAPE, 0);
+    // On the way: what is pressed, and a list that opens and closes.
+    auto press = [&](const char* name, uint32_t more, const wchar_t* called, int times) {
+        const Rect at = d.panel.place(name, more);
+        d.drag(at.cx(), at.cy(), at.cx(), at.cy());
+        shoot(called, times);
+    };
+    press("sharp", 0, L"pressed-tick", 4);
+    d.panel.button(false);
+    shoot(L"pressed-tick-goes", 5);
+    d.draw(30);
+    press("height", 0, L"pressed-combo", 4);
+    d.panel.button(false);
+    shoot(L"list-opens", 4);
+    d.draw(30);
+    press("list", 3, L"pressed-line", 4);
+    d.panel.button(false);
+    shoot(L"list-closes", 4);
+    d.panel.opened(Panel::Page::Capture);
+    d.draw(30);
+    press("save", 0, L"pressed-button", 6);
+    d.release();
+    press("mic.more", 0, L"pressed-gear", 6);
+    d.panel.button(false);
+    shoot(L"box-opens", 4, true);
+    d.draw(30);
+    press("mic.more", 0, L"pressed-gear-open", 6);
+    d.panel.button(false);
+    shoot(L"box-closes", 4, true);
+    d.draw(30);
+    press("latest", 1, L"pressed-clip", 6);
+    d.panel.move(-1, -1);
+    d.release();
+    press("tab", 1, L"pressed-tab", 6);
+    d.panel.button(false);
+    d.draw(30);
     // On the way from one page to another.
     for (auto [tab, name] : {std::pair{"page", L"moving-page"}, {"tab", L"moving-tab"}}) {
         d.panel.opened(Panel::Page::Settings, Panel::Tab::Video);
@@ -4591,7 +5808,7 @@ static void picturePanel(int height) {
     }
     fresh();
     host.now.panelWidth = (int)Panel::kMinWidth, host.now.panelHeight = (int)Panel::kMinHeight;
-    for (auto [page, name] : {std::pair{Panel::Page::Capture, L"small-capture"}, {Panel::Page::Gallery, L"small-gallery"}, {Panel::Page::Interface, L"small-interface"}, {Panel::Page::Settings, L"small-settings"}}) {
+    for (auto [page, name] : {std::pair{Panel::Page::Capture, L"small-capture"}, {Panel::Page::Gallery, L"small-gallery"}, {Panel::Page::Interface, L"small-interface"}, {Panel::Page::Nvidia, L"small-nvidia"}, {Panel::Page::Settings, L"small-settings"}}) {
         d.panel.opened(page, Panel::Tab::Keys);
         shoot(name);
     }
@@ -4605,7 +5822,7 @@ static void picturePanel(int height) {
     };
     clip(L"small-clip");
     host.now.panelWidth = 1100, host.now.panelHeight = 720;
-    for (auto [page, name] : {std::pair{Panel::Page::Capture, L"large-capture"}, {Panel::Page::Gallery, L"large-gallery"}, {Panel::Page::Interface, L"large-interface"}, {Panel::Page::Settings, L"large-settings"}}) {
+    for (auto [page, name] : {std::pair{Panel::Page::Capture, L"large-capture"}, {Panel::Page::Gallery, L"large-gallery"}, {Panel::Page::Interface, L"large-interface"}, {Panel::Page::Nvidia, L"large-nvidia"}, {Panel::Page::Settings, L"large-settings"}}) {
         d.panel.opened(page);
         shoot(name);
     }
@@ -4660,18 +5877,19 @@ static void printWork(int seconds) {
 }
 
 // The replay alone, during a game and on the desktop, where pictures that repeat the one before are left out.
-static void resting(int seconds, int fps, int codec) {
+static void resting(int seconds, int fps, int codec, int height) {
     Settings s;
     s.replay = true;
     s.microphone = false;
     s.fps = fps;
     s.codec = codec;
+    s.height = height;
     Engine engine([](const EngineEvent&) {}, [](const ScreenNews&) {});
-    for (bool playing : {true, false, true, false}) {
-        engine.setGame({playing, playing, L"Game", MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)});
+    for (int state = 0; state < 3; state++) {
+        engine.setGame({state < 2, state < 1, L"Game", MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY)});
         engine.configure(s);
         Sleep(2000);
-        printf("%s:\n", playing ? "during a game" : "on the desktop");
+        puts(state == 0 ? "during a game:" : state == 1 ? "the game is behind another window:" : "on the desktop:");
         printWork(seconds);
     }
     engine.shutdown();
@@ -4746,6 +5964,10 @@ int wmain(int argc, wchar_t** argv) {
         std::wstring what = argc > 1 ? argv[1] : L"";
         auto number = [&](int i, int otherwise) { return argc > i ? _wtoi(argv[i]) : otherwise; };
         if (what == L"colors") colors();
+        else if (what == L"sharp") sharpColors();
+        else if (what == L"enlarge") enlarging();
+        else if (what == L"convert") conversionCost(number(2, 1440));
+        else if (what == L"film" && argc > 2) filmBoth(argv[2], number(3, 1280), number(4, 720), number(5, 120), number(6, 1), number(7, 25));
         else if (what == L"sync") sync(number(2, 0));
         else if (what == L"tracks") tracks();
         else if (what == L"middle") middle();
@@ -4755,18 +5977,21 @@ int wmain(int argc, wchar_t** argv) {
         else if (what == L"memory") memory();
         else if (what == L"speed") speed(number(2, 1440), number(3, 4), number(4, 6));
         else if (what == L"burden") burden(number(2, 8000), number(3, 1000), number(4, 1));
-        else if (what == L"rate") rate(number(2, 0), number(3, 80), number(4, 120), number(5, 1) != 0);
-        else if (what == L"quality") quality(number(2, 0), number(3, 60), number(4, 120), number(5, 4), number(6, 1) != 0);
+        else if (what == L"rate") rate(number(2, 0), number(3, 80), number(4, 120));
+        else if (what == L"modes") modes(number(2, 0), number(3, 60));
+        else if (what == L"quality") quality(number(2, 0), number(3, 60), number(4, 120), number(5, 4), number(6, 0));
         else if (what == L"picture-scene") pictureScene();
         else if (what == L"cost") cost(number(2, 120), number(3, 0), number(4, 1000), number(5, 0), number(6, 40));
         else if (what == L"sensors") sensors();
         else if (what == L"games") games();
         else if (what == L"watch") watch(number(2, 20));
+        else if (what == L"smooth") smooth(number(2, 5), number(3, 2));
         else if (what == L"picture-hud") pictureHud();
         else if (what == L"picture-line") pictureLine();
         else if (what == L"picture-motion") pictureMotion();
         else if (what == L"statistics") statistics();
         else if (what == L"panel") panel();
+        else if (what == L"nvidia") nvidia();
         else if (what == L"snip") snipping();
         else if (what == L"shots") shots();
         else if (what == L"clipboard") clipboard();
@@ -4775,23 +6000,28 @@ int wmain(int argc, wchar_t** argv) {
         else if (what == L"foreign") foreign();
         else if (what == L"profile") profile(number(2, 5), number(3, 1), number(4, 0), number(5, 120), number(6, 0), number(7, 0), number(8, 1) != 0);
         else if (what == L"follow") follow();
-        else if (what == L"resting") resting(number(2, 5), number(3, 120), number(4, 1));
+        else if (what == L"resting") resting(number(2, 5), number(3, 120), number(4, 1), number(5, 0));
         else if (what == L"start") start(number(2, 120));
         else if (what == L"picture-symbols") pictureSymbols(argc - 2, argv + 2);
         else if (what == L"picture-snip") pictureSnip();
         else if (what == L"picture-panel") picturePanel(number(2, 1440));
         else if (what == L"desktop") desktop(number(2, 4));
+        else if (what == L"cut") cutting(number(2, 0));
+        else if (what == L"cut-try" && argc > 4) cutTry(argv[2], _wtoi(argv[3]), _wtoi(argv[4]));
+        else if (what == L"film-make" && argc > 4) numberedClip(argv[2], _wtoi(argv[3]), _wtoi(argv[4]));  // for the checks of the player
+        else if (what == L"film-enlarge" && argc > 5) enlargeFilm(argv[2], argv[3], {number(4, 2560), number(5, 1440), number(6, 7680), number(7, 4320), number(8, 1) > 0, number(8, 1) > 1});
         else if (what == L"clip-reader") clipReader();
         else if (what == L"clip-pictures") clipPictures(number(2, 0));
         else if (what == L"clip-exact") clipExact();
         else if (what == L"clip-playing") clipPlaying(number(2, 0));
+        else if (what == L"clip-parts") clipParts(number(2, 0), argc > 3 ? argv[3] : L"");
         else if (what == L"clip-trouble") clipTrouble();
         else if (what == L"clip-cost") clipCost(number(2, 5));
         else if (what == L"counter") counter();
         else if (what == L"view") view();
         else if (what == L"explorer") explorer();
         else if (what == L"frames") frames(number(2, 200));
-        else if (what == L"screen") screen(number(2, 4), number(3, 120), number(4, 0));
+        else if (what == L"screen") screen(number(2, 4), number(3, 120), number(4, 0), number(5, 0));
         else expect(false, "unknown check");
     } catch (const Failure& f) { expect(false, "%s %08lx", f.what.c_str(), f.code); }
     printf(failures ? "%d check(s) failed\n" : "all checks passed\n", failures);

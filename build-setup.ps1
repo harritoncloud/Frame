@@ -24,7 +24,7 @@ function Write-FrameDirectory([string]$relative) {
     "<Component Id='$id' Guid='$guid'><RegistryValue Root='HKCU' Key='Software\Frame\Files' Name='$id' Type='integer' Value='1' KeyPath='yes'/>"
     $files = Get-ChildItem -LiteralPath "bin\$relative" -File | Where-Object { "$relative\$($_.Name)" -notmatch $unused }
     if (!$relative) {
-        $files = foreach ($name in 'Frame.exe','FrameOverlay.exe','ffmpeg.exe','libvlc.dll','libvlccore.dll') { Get-Item "bin\$name" }
+        $files = foreach ($name in 'Frame.exe','FrameOverlay.exe','FrameView.dll','ffmpeg.exe','libvlc.dll','libvlccore.dll') { Get-Item "bin\$name" }
         $files += Get-Item deps/VLC-LGPL.txt,deps/ffmpeg-9.1-essentials_build/LICENSE
     }
     foreach ($file in $files) {

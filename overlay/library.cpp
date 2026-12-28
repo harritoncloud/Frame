@@ -272,7 +272,7 @@ std::wstring Library::prepare(const ClipFile& file) {
     // Its time lies before the place that was asked for, and only "passthrough" lets it through.
     double at = file.milliseconds / 2000.0;
     runTool(appFolder() + L"\\ffmpeg.exe", textf(L"-v error -nostdin -threads 2 -skip_frame nokey -noaccurate_seek -ss %.3f -i \"", at) + file.path +
-            textf(L"\" -map 0:v:0 -frames:v 1 -an -vf scale=%d:-2:flags=bilinear -fps_mode passthrough -q:v 4 -update 1 -y \"", kPreviewWidth) + fresh + L"\"", 20'000);
+            textf(L"\" -map 0:v:0 -frames:v 1 -an -vf scale=%d:-2:flags=bilinear+accurate_rnd -fps_mode passthrough -q:v 4 -update 1 -y \"", kPreviewWidth) + fresh + L"\"", 20'000);
     const bool made = MoveFileExW(fresh.c_str(), kept.c_str(), MOVEFILE_REPLACE_EXISTING);
     guard.lock();
     making_.erase(name);

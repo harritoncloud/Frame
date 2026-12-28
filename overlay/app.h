@@ -8,6 +8,7 @@ constexpr wchar_t kOpenRequest[] = L"Frame.Overlay.Open", kQuitRequest[] = L"Fra
 
 struct Picture;
 struct Hotkey;
+struct NvidiaDriver;
 
 // What the program asks of Windows for its hotkeys. This one agrees to everything and does nothing, for checks.
 struct KeySystem {
@@ -26,6 +27,7 @@ struct AppOptions {
     bool quiet = false;        // for checks: shows no window, takes no hotkeys, leaves the tray, the clipboard and the autostart alone
     std::function<void(const Picture&, const Bytes& png)> clipboard;  // gets what would have gone there
     KeySystem* keys = nullptr;                                        // another one than that of Windows
+    NvidiaDriver* nvidia = nullptr;                                   // another one than the real one
 };
 
 // The program in the notification area. Returns when the user has closed it.

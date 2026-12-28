@@ -10,6 +10,11 @@ struct MonitorInfo {
 };
 std::vector<MonitorInfo> listMonitors();
 
+// Windows calls a monitor \\.\DISPLAY1. That stays when its handle changes.
+std::wstring deviceOf(HMONITOR monitor);
+HMONITOR monitorOf(const std::wstring& device);    // null if it is gone
+std::wstring modelOf(const std::wstring& device);  // what it calls itself, such as LG ULTRAGEAR
+
 // Raises this process on the graphics card so that recording stays even in a game that uses
 // all of it. Windows allows it only to administrators; without the right nothing changes.
 void raiseGpuPriority();

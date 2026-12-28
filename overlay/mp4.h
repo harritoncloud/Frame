@@ -43,6 +43,8 @@ private:
 // parameter sets and delimiters removed because the file header carries them.
 // There has to be room for size + size / 4 bytes. Returns how many it are in the end.
 size_t packForMp4(const uint8_t* data, size_t size, Codec codec, uint8_t* to);
+// The way back, added to what is there already. What only fills up stays behind.
+void unpackFromMp4(const uint8_t* data, size_t size, Codec codec, Bytes& to);
 
 class FileOut {
 public:
@@ -127,6 +129,7 @@ struct Movie {
         Bytes headers;                   // what the decoder has to know beforehand, as in VideoFormat and AudioFormat
         int lengthBytes = 0;             // of the numbers that H.264 and HEVC have in front of their units
         int width = 0, height = 0;
+        uint32_t rate = 1, frame = 0;    // time units in a second and in the first piece
         std::vector<Piece> pieces;       // in the order in which they are decoded
     };
     std::vector<Track> tracks;

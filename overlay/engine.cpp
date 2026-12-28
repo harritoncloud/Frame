@@ -216,8 +216,7 @@ std::wstring Engine::newFile(const wchar_t* extension, bool replay) const {
     while (!clean.empty() && (clean.back() == L' ' || clean.back() == L'.')) clean.pop_back();
     if (clean.empty()) clean = L"Frame";
     if (clean.size() > 80) clean.resize(80);
-    std::wstring folder = settings_.clipFolder();
-    if (settings_.gameFolders) folder += L"\\" + clean;
+    const std::wstring folder = settings_.clipFolder() + L"\\" + clean;
     if (!makeFolder(folder)) throw Failure{HRESULT_FROM_WIN32(GetLastError()), "cannot create the folder for clips"};
     SYSTEMTIME t;
     GetLocalTime(&t);
@@ -472,7 +471,8 @@ void Engine::update() {
             }
         } else if (replay) replay->pause(now());
         session_->watch(watched_ != nullptr);
-        session_->setSparing(!recording_ && !game_.running);
+        session_->setSparing(!recording_ && !game_.inFront);  // a game in the background is none that anybody plays
+        session_->setSharp(settings_.sharpColors);
         session_->setActive(recording_ || armed);
     }
     HMONITOR watched = session_ || asleep_ || shots_ ? nullptr : watched_.load();

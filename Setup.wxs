@@ -1,5 +1,5 @@
 ﻿<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
- <Product Id="*" Name="Frame" Language="1033" Version="1.7.2" Manufacturer="Frame" UpgradeCode="0B3557AE-0DB4-457B-BAEC-B02852DDFEC3">
+ <Product Id="*" Name="Frame" Language="1033" Version="2.0.1" Manufacturer="Frame" UpgradeCode="0B3557AE-0DB4-457B-BAEC-B02852DDFEC3">
   <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited"/>
   <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Frame is already installed."/>
   <MediaTemplate EmbedCab="yes" CompressionLevel="high"/>
@@ -35,7 +35,11 @@
         <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLDIR]Frame.exe&quot; &quot;%1&quot;"/>
         <?include deps\formats.wxi?>
        </RegistryKey>
+       <!-- A Windows image can bring its own copy of Frame and open photos and videos through these two types. They then lead here. -->
+       <RegistryValue Root="HKCU" Key="Software\Classes\Frame.Photo\shell\open\command" Type="string" Value="&quot;[INSTALLDIR]Frame.exe&quot; &quot;%1&quot;"/>
+       <RegistryValue Root="HKCU" Key="Software\Classes\Frame.Video\shell\open\command" Type="string" Value="&quot;[INSTALLDIR]Frame.exe&quot; &quot;%1&quot;"/>
        <RemoveFile Id="VlcCache" Directory="PluginsDir" Name="plugins.dat" On="uninstall"/>
+       <RemoveFile Id="StartList" Name="Frame.start" On="uninstall"/>
       </Component>
       <Component Id="DesktopLink" Guid="F0BF2345-98ED-4270-905B-FEA8E411B1F8">
        <Condition>DESKTOPLINK = "1" OR Installed</Condition>

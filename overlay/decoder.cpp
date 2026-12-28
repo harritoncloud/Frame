@@ -308,6 +308,26 @@ DXVA_PicParams_AV1 describeAv1(const CUVIDPICPARAMS& p, int index, unsigned maxW
 
 }  // namespace
 
+ComPtr<ID3D11Device> nvidiaDevice() {
+    ComPtr<IDXGIFactory1> factory;
+    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "graphics");
+    ComPtr<IDXGIAdapter1> adapter;
+    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; i++, adapter.Reset()) {
+        DXGI_ADAPTER_DESC1 desc;
+        adapter->GetDesc1(&desc);
+        if (desc.VendorId != 0x10DE) continue;
+        ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11DeviceContext> context;
+        check(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context), "graphics");
+        ComPtr<ID3D11Multithread> safe;
+        if (SUCCEEDED(context.As(&safe))) safe->SetMultithreadProtected(TRUE);
+        ComPtr<IDXGIDevice> priority;
+        if (SUCCEEDED(device.As(&priority))) priority->SetGPUThreadPriority(-7);  // whatever else is to be drawn comes first
+        return device;
+    }
+    throw Failure{E_NOINTERFACE, "this needs an NVIDIA card"};
+}
+
 VideoDecoder::Reader::Reader() : library(LoadLibraryExW(L"nvcuvid.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
     if (!library) throw Failure{HRESULT_FROM_WIN32(GetLastError()), "no NVIDIA decoder on this computer"};
     create = (tcuvidCreateVideoParser*)GetProcAddress(library, "cuvidCreateVideoParser");
@@ -355,6 +375,7 @@ void VideoDecoder::restart() {
     p.pfnDisplayPicture = [](void* self, CUVIDPARSERDISPINFO* shown) { return ((VideoDecoder*)self)->guarded([&] { return ((VideoDecoder*)self)->show(shown); }); };
     if (const CUresult result = reader_.create(&parser_, &p)) throw Failure{E_FAIL, "the reader of the video data " + std::to_string((int)result)};
     begins_ = true;
+    entries_ = 0;
 }
 
 void VideoDecoder::feed(HANDLE file, size_t number) {
@@ -365,6 +386,12 @@ void VideoDecoder::feed(HANDLE file, size_t number) {
     begins_ = false;
     if (!readFrom(file, piece.at, data_.data() + before, piece.size)) throw Failure{HRESULT_FROM_WIN32(GetLastError()), "reading the file"};
     if (track_.lengthBytes) startCodes(before);
+    // HEVC: what comes behind a key frame but is shown before it may refer to pictures before it. Where everything begins with
+    // that key frame, the driver leaves these out but goes on counting them, and the next ones get the wrong time stamps.
+    if (codec_ == cudaVideoCodec_HEVC) {
+        if (kind_ >= 16 && kind_ < 24) entries_ = kind_ < 19 ? 1 : std::min(entries_ + 1, 2);
+        else if ((kind_ == 8 || kind_ == 9) && entries_ < 2) return;
+    }
     CUVIDSOURCEDATAPACKET packet{};
     packet.flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
     packet.payload = data_.data();
@@ -406,6 +433,7 @@ void VideoDecoder::startCodes(size_t from) {
             size_t size = 0;
             for (int i = 0; i < bytes; i++) size = size << 8 | in[at++];
             size = std::min(size, in.size() - at);
+            if (size && (in[at] >> 1 & 63) < 32) kind_ = in[at] >> 1 & 63;
             data_.insert(data_.end(), {0, 0, 0, 1});
             data_.insert(data_.end(), in.begin() + at, in.begin() + at + size);
             at += size;
@@ -420,6 +448,7 @@ void VideoDecoder::startCodes(size_t from) {
             data_.resize(at);
             break;
         }
+        if (at + 4 < data_.size() && (p[4] >> 1 & 63) < 32) kind_ = p[4] >> 1 & 63;
         p[0] = p[1] = p[2] = 0;
         p[3] = 1;
         at += 4 + size;
@@ -476,6 +505,8 @@ int VideoDecoder::begin(const CUVIDEOFORMATEX& all) {
     codedHeight_ = f.coded_height;
     if (f.codec == cudaVideoCodec_AV1 && f.seqhdr_data_length >= 8) sequenceWidth_ = all.av1.max_width, sequenceHeight_ = all.av1.max_height;
 
+    const int curve = f.video_signal_description.transfer_characteristics;
+    bright_ = curve == 16 || curve == 18;
     // Recordings of this program say what they consist of. What others leave out follows from the size.
     const int said = f.video_signal_description.matrix_coefficients;
     const bool full = f.video_signal_description.video_full_range_flag, old = said == 5 || said == 6 || (said != 1 && said != 9 && said != 10 && h < 720), wide = said == 9 || said == 10;
