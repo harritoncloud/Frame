@@ -78,16 +78,23 @@ sealed class Film {
  // Not every film says what its numbers mean. Players go by the size then, and what is made of a film can have another one.
  // So this says it, a filter for ffmpeg. A film in red, green and blue gets the numbers that all others have.
  string tint;
- public string Pixels="";        // how they are stored, as ffmpeg calls it, and whether the film was made for bright monitors.
- public bool Bright;             // Both are known when Tint has been asked for
+ // The rest is known when Tint has been asked for: how the pixels are stored, as ffmpeg calls it, what the film says about its
+ // matrix, its primaries and its curve, and whether it was made for bright monitors. Hybrid: in the way of television.
+ public string Pixels="",Matrix="",Primaries="",Curve="";
+ public bool Bright,Hybrid;
  public string Tint{get{
   if(tint==null)using(var p=Tools.Begin(Tools.Ffmpeg,"-nostdin -hide_banner -i \""+Path+"\"",Path)){tint=Meaning(p.StandardError.ReadToEnd());p.WaitForExit();}
   return tint;
  }}
  string Meaning(string words){
   var said=Regex.Match(words,@": Video: .*?, (\w+)(?:\((.*?)\))?, \d+x\d+");string kind=Pixels=said.Groups[1].Value,more=said.Groups[2].Value;
-  Bright=more.Contains("smpte2084")||more.Contains("arib-std-b67");
-  if(Regex.IsMatch(kind,"^(0|a|x2)?(rgb|bgr|gbr)|^pal8"))return ",scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_inp,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709";
+  var three=Regex.Match(more,@"([\w-]+)/([\w-]+)/([\w-]+)");string all=Regex.Match(more,@"(?:^|, )((?:bt|smpte|fcc|ycgco)[\w-]*)").Groups[1].Value;
+  Func<int,string> name=i=>(three.Success?three.Groups[i].Value:all).Replace("unknown","");
+  Matrix=name(1);Primaries=name(2);Curve=name(3);Hybrid=Curve=="arib-std-b67";Bright=Hybrid||Curve=="smpte2084";
+  if(Regex.IsMatch(kind,"^(0|a|x2)?(rgb|bgr|gbr)|^pal8")){
+   Matrix="gbr";
+   return ",scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_inp,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709";
+  }
   if(Regex.IsMatch(more,@"(^|, )(bt|smpte|fcc|ycgco|chroma|ictcp)"))return "";
   string usual=(Plain?Height:Math.Min(Width,Height))<720?"smpte170m":"bt709";
   return ",setparams=range="+(more.StartsWith("pc")?"pc":"tv")+":colorspace="+usual+":color_primaries="+usual+":color_trc="+usual;
@@ -132,6 +139,14 @@ sealed class Film {
   if(Math.Abs(near[0]/(double)near[1]/rate-1)<loose){Rate=near[0];Part=near[1];}
   else if(Math.Abs(Math.Round(rate)/rate-1)<loose&&Math.Round(rate)>=1){Rate=(int)Math.Round(rate);Part=1;}
   else{Rate=(int)Math.Round(rate*1000);Part=1000;}
+ }
+ // For the copy of an MPEG stream. Now and then a time in there is wrong, and a jump to such a place ends beside it. So only
+ // those key frames count that have even times around them, the same as in the film.
+ public void Doubt(Film film){
+  double usual=1e6/Speed;var key=Key.Select((k,i)=>k&&film.Key[i]).ToArray();
+  for(int i=0;i<Count;i++)if(Math.Abs(Times[i]-film.Times[i])>usual/4||i>0&&Math.Abs(Times[i]-Times[i-1]-usual)>usual/2)
+   for(int near=Math.Max(0,i-5);near<Math.Min(Count,i+5);near++)key[near]=false;
+  Key=key;Straight=false;Measure();
  }
  bool Fits(double each){
   double most=Math.Min(.3*each,2500);

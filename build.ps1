@@ -11,7 +11,7 @@ if ($Test) {
     & $compiler $options /target:exe /main:Tests /out:deps\FrameTests.exe $sources FrameTests.cs PlayTests.cs HandTests.cs SpeedTests.cs StressTests.cs
     if ($LASTEXITCODE) { exit 1 }
     if ($Run -contains 'none') { exit 0 }
-    # The last wave makes up new films each time. A number that it prints brings the same film again.
+    # The last two waves make up new films each time. A number that they print brings the same film again.
     $seed = Get-Random -Maximum 1000000
     $waves = if ($Run) { , $Run } else {
         @('film', 'parts'),
@@ -19,9 +19,13 @@ if ($Test) {
         @('tints 0', 'tints 1', 'tints 2', 'tints 3'),
         @('direct 0', 'direct 1', 'direct 2'),
         @('play 0', 'play 1'),
+        @('play 2', 'play 3'),
+        @('play 4', 'paused'),
+        @('whole 0', 'whole 1', 'mouse', 'drawn'),
         @('hand 0', 'hand 2', 'hand 3'),
         @('hand 1'),
-        @("chance $seed 9", "chance $($seed + 1) 9", "clips $seed 4", "stroll $seed 5", "copies $seed 2", "copies $($seed + 1) 2")
+        @("chance $seed 9", "chance $($seed + 1) 9", "clips $seed 4", "stroll $seed 5", "copies $seed 2", "copies $($seed + 1) 2"),
+        @("vlc $seed 3", "vlc $($seed + 1) 3", "vlc $($seed + 2) 3", "vlc $($seed + 3) 3")
     }
     & .\checks.ps1 deps\FrameTests.exe $waves
     exit $LASTEXITCODE

@@ -17,11 +17,11 @@ static class Tools {
  public static string Folder=Application.StartupPath;
  public static bool Nvidia{get{return File.Exists(Path.Combine(Folder,Overlay))&&File.Exists(Path.Combine(Environment.SystemDirectory,"nvEncodeAPI64.dll"));}}
  // They start in the folder of the film, so that its name is enough.
- public static Process Begin(string name,string args,string film,bool input=false){
+ public static Process Begin(string name,string args,string film,bool input=false,bool soon=false){
   var p=new Process{StartInfo=new ProcessStartInfo(Path.Combine(Folder,name),args){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Path.GetDirectoryName(film),
    RedirectStandardInput=input,RedirectStandardOutput=true,RedirectStandardError=true,StandardErrorEncoding=Encoding.UTF8}};
   p.Start();
-  try{p.PriorityClass=ProcessPriorityClass.BelowNormal;}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}  // it can be over already
+  if(!soon)try{p.PriorityClass=ProcessPriorityClass.BelowNormal;}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}  // it can be over already
   return p;
  }
  public static void Kill(Process p){try{p.Kill();}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}}

@@ -66,6 +66,9 @@ static class Gdi {
  [DllImport(dll)] public static extern int SetBkMode(P dc,int mode);
  [DllImport(dll)] public static extern P CreateDIBSection(P dc,ref BitmapHeader header,uint usage,out P data,P section,uint offset);
  [DllImport(dll)] public static extern int SetDIBitsToDevice(P dc,int x,int y,int w,int h,int fromX,int fromY,int first,int lines,int[] pixels,ref BitmapHeader header,uint usage);
+ [DllImport(dll)] public static extern int StretchDIBits(P dc,int x,int y,int w,int h,int fromX,int fromY,int fromW,int fromH,P pixels,ref BitmapHeader header,uint usage,uint how);
+ [DllImport(dll)] public static extern int SetStretchBltMode(P dc,int mode);
+ [DllImport(dll)] public static extern bool PatBlt(P dc,int x,int y,int w,int h,uint how);
  [DllImport(dll,CharSet=CharSet.Unicode)] public static extern bool GetTextExtentPoint32(P dc,string text,int length,out Size size);
  [DllImport(dll,CharSet=CharSet.Unicode)] public static extern bool ExtTextOut(P dc,int x,int y,int options,P area,string text,int length,P steps);
  [DllImport(dll,CharSet=CharSet.Unicode)] public static extern P CreateFont(int height,int width,int escapement,int orientation,int weight,int italic,int underline,int strike,
@@ -105,6 +108,7 @@ sealed class Letters {
   if(known.TryGetValue(key,out made))return made;
   if(known.Count>300)known.Clear();
   var room=Measure(text,size,bold);
+  Choose(size,bold);                               // if the size was known already, the font is still another one
   made=new Letters{Width=Math.Min(Room,room.Width+2*Pad),Height=Math.Min(High,room.Height)};
   made.Cover=new byte[made.Width*made.Height];
   var line=new int[made.Width];
@@ -768,17 +772,25 @@ partial class Frame:Form {
  [StructLayout(LayoutKind.Sequential)]
  struct Sides {public int Left,Top,Right,Bottom;}
  [StructLayout(LayoutKind.Sequential)]
+ struct Placing {public P window,after;public int x,y,w,h,flags;}
+ [StructLayout(LayoutKind.Sequential)]
  struct Taskbar {public int size;public P window;public int message,edge;public Sides place;public P data;}
  const string dll="user32.dll";
  [DllImport(dll)] static extern bool SetProcessDPIAware();
  [DllImport(dll)] static extern bool IsZoomed(P window);
+ [DllImport(dll)] static extern bool SetWindowPos(P window,P after,int x,int y,int w,int h,int flags);
+ [DllImport(dll)] static extern int GetWindowLong(P window,int what);
+ [DllImport(dll)] static extern int SetWindowLong(P window,int what,int value);
  [DllImport(dll)] static extern int GetSystemMetrics(int what);
  [DllImport(dll)] static extern P SendMessage(P window,int message,P w,P l);
  [DllImport(dll,CharSet=CharSet.Unicode)] static extern P LoadImage(P module,P name,int type,int width,int height,int flags);
  [DllImport("shell32.dll")] static extern P SHAppBarMessage(int message,ref Taskbar bar);
  [DllImport("dwmapi.dll")] static extern int DwmFlush();
+ [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(P window,int what,ref int value,int size);
+ [DllImport(dll)] static extern int SetWindowRgn(P window,P shape,bool draw);
+ [DllImport("gdi32.dll")] static extern P CreateRectRgn(int left,int top,int right,int bottom);
  readonly Panel stage=new Panel();
- readonly PictureBox photo=new PictureBox();
+ readonly Photo photo=new Photo();
  readonly Board board=new Board();                 // the window itself: the title and the start page
  readonly Layer bar;
  readonly Layer[] sides;                           // the arrows beside the picture
@@ -790,7 +802,7 @@ partial class Frame:Form {
  readonly Timer tick=new Timer{Interval=16};
  readonly Stopwatch timeline=Stopwatch.StartNew(),idle=Stopwatch.StartNew();
  Point lastMouse;
- bool reveal;
+ bool reveal,hidden;                               // the bar is there, the pointer is not
  string look;
  readonly OwnView own=new OwnView();
  readonly VlcView other=new VlcView();
@@ -804,7 +816,6 @@ partial class Frame:Form {
  string sideLook;
  bool picture,busy,wide,editing;
  Rectangle normal;
- FormWindowState previous;
  int volume=85,restore=85;
  bool voice=true,hasVoice;
  readonly System.Threading.AutoResetEvent moving=new System.Threading.AutoResetEvent(false);
@@ -826,11 +837,9 @@ partial class Frame:Form {
   quality=(Quality)Kept.Get("quality",0,0,3);if(!offered.Contains(quality))quality=Quality.Original;
   bar=new Layer(this,DrawBar);
   sides=new[]{new Layer(this,b=>DrawSide(b,0)),new Layer(this,b=>DrawSide(b,1))};
-  stage.BackColor=photo.BackColor=Color.Black;
-  stage.Visible=photo.Visible=false;
-  photo.Dock=DockStyle.Fill;photo.SizeMode=PictureBoxSizeMode.Zoom;
+  stage.BackColor=Color.Black;stage.Visible=false;
   stage.Controls.AddRange(new Control[]{own.Panel,other.Panel,photo});Controls.Add(stage);
-  photo.DoubleClick+=(s,e)=>Wide();own.Panel.DoubleClick+=(s,e)=>Wide();
+  foreach(var c in new Control[]{photo,own.Panel}.Concat(other.Panel.Controls.Cast<Control>()))c.DoubleClick+=(s,e)=>Wide();
   AllowDrop=true;
   DragEnter+=(s,e)=>{if(!busy&&e.Data.GetDataPresent(DataFormats.FileDrop)){e.Effect=DragDropEffects.Copy;Drop(true);}};
   DragLeave+=(s,e)=>Drop(false);
@@ -859,16 +868,32 @@ partial class Frame:Form {
  }
  void Drop(bool on){dropping=on;Invalidate();}
  // ---- the window
- protected override CreateParams CreateParams{get{var p=base.CreateParams;p.Style|=0x02000000;return p;}}  // never paints over the video
+ // It never paints over the video. In full screen it has neither a title nor a border, not even for Windows, which would not let
+ // it get larger than the place beside the taskbar.
+ const int framed=0xCF0000;
+ protected override CreateParams CreateParams{get{var p=base.CreateParams;p.Style|=0x02000000;if(wide)p.Style&=~framed;return p;}}
  protected override void OnHandleCreated(EventArgs e){
   base.OnHandleCreated(e);
+  shape=Rectangle.Empty;Shape(wide?shape:room);
+  // Windows 11 would make the corners round and draw a line around the window.
+  int square=1,none=-2;
+  DwmSetWindowAttribute(Handle,33,ref square,4);DwmSetWindowAttribute(Handle,34,ref none,4);
   var small=Mark(SystemInformation.SmallIconSize.Width);
   if(small!=null)SendMessage(Handle,0x80,P.Zero,small.Handle);
+ }
+ // The theme of Windows would cut off its upper corners, unless it has a shape of its own. That is a rectangle larger than any
+ // window. Only a maximised one is cut, at the edges of the screen, or else another monitor could show what lies outside. In
+ // full screen it has none.
+ Rectangle shape,room=whole;
+ static readonly Rectangle whole=new Rectangle(0,0,32767,32767);
+ void Shape(Rectangle now){
+  if(now==shape)return;
+  shape=now;SetWindowRgn(Handle,now.IsEmpty?P.Zero:CreateRectRgn(now.Left,now.Top,now.Right,now.Bottom),false);
  }
  protected override void OnPaintBackground(PaintEventArgs e){}
  protected override void OnPaint(PaintEventArgs e){
   int w=ClientSize.Width,h=ClientSize.Height;
-  if(w<=0||h<=0||scale==0)return;
+  if(w<=0||h<=0||scale==0||wide&&stage.Visible)return;  // in full screen the film is all there is
   if(canvas==null||canvas.Width!=w||canvas.Height!=h||canvas.Scale!=scale)canvas=new Canvas(w,h,scale);
   board.Draw(canvas,DrawWindow);
   foreach(var task in board.Tasks())BeginInvoke(task);
@@ -890,6 +915,7 @@ partial class Frame:Form {
  protected override void WndProc(ref Message m){
   switch(m.Msg){
    case 0x83:                                      // WM_NCCALCSIZE: the window draws its own frame
+    room=whole;
     if(!wide&&IsZoomed(Handle)){
      // When it is maximised, Windows puts the frame outside of the screen.
      var r=(Sides)Marshal.PtrToStructure(m.LParam,typeof(Sides));
@@ -897,6 +923,7 @@ partial class Frame:Form {
      r.Left+=outside;r.Top+=outside;r.Right-=outside;r.Bottom-=outside;
      var asked=new Taskbar{size=Marshal.SizeOf(typeof(Taskbar))};
      if(((int)SHAppBarMessage(4,ref asked)&1)!=0)r.Bottom--;  // a taskbar that hides only comes back if a line is left free
+     room=new Rectangle(outside,outside,r.Right-r.Left,r.Bottom-r.Top);
      Marshal.StructureToPtr(r,m.LParam,false);
     }
     m.Result=P.Zero;return;
@@ -905,8 +932,20 @@ partial class Frame:Form {
     m.Result=(P)Grasp(PointToClient(new Point((short)at,(short)(at>>16))));return;
    case 0x85:case 0xAE:case 0xAF:m.Result=P.Zero;return;  // WM_NCPAINT, and what the themes send to draw a title and a frame
    case 0x86:m.Result=(P)1;return;                 // WM_NCACTIVATE: once the window has been full screen, Windows draws an old frame over it, even if it is told not to
+   case 0x46:                                      // WM_WINDOWPOSCHANGING: in full screen it has the whole monitor, even if it was maximised or the keys of Windows put it aside
+    var to=(Placing)Marshal.PtrToStructure(m.LParam,typeof(Placing));
+    base.WndProc(ref m);
+    if(!wide||(to.flags&3)!=0||to.x<-30000)return;  // it stays where it is, or it goes to the taskbar
+    var all=Screen.FromRectangle(new Rectangle(to.x,to.y,to.w,to.h)).Bounds;
+    to.x=all.X;to.y=all.Y;to.w=all.Width;to.h=all.Height;
+    Marshal.StructureToPtr(to,m.LParam,false);return;
    case 0x47:                                      // WM_WINDOWPOSCHANGED
-    bool before=placing;placing=true;base.WndProc(ref m);placing=before;return;
+    if(placing){base.WndProc(ref m);return;}       // the change of the shape sends this, too
+    placing=true;
+    if(!shape.IsEmpty&&shape!=(wide?Rectangle.Empty:room))Shape(whole);  // what was cut off is to be seen again
+    base.WndProc(ref m);
+    Shape(wide?Rectangle.Empty:room);              // only now, or else Windows 11 would show the new size with the old picture for a moment
+    placing=false;return;
   }
   base.WndProc(ref m);
  }
@@ -945,16 +984,19 @@ partial class Frame:Form {
    sides[i].Place(new Rectangle(PointToScreen(new Point(i==0?area.Left+gap:area.Right-gap-broad,area.Top+(area.Height+(int)(SideHigh*now))/2-tall)),new Size(broad,tall)),now);
   Invalidate();
  }
+ // Everything changes at once and right after a picture of the monitor, so that nobody sees anything half done. Windows Forms
+ // would do it in several steps, and in between Windows would draw a title of old times.
  void Wide(){
   if(busy)return;
   idle.Restart();
-  wide=!wide;
-  if(wide){
-   previous=WindowState;normal=previous==FormWindowState.Normal?Bounds:RestoreBounds;
-   var screen=Screen.FromControl(this);
-   WindowState=FormWindowState.Normal;FormBorderStyle=FormBorderStyle.None;Bounds=screen.Bounds;
-  }else{FormBorderStyle=FormBorderStyle.Sizable;Bounds=normal;WindowState=previous;}
-  Arrange();
+  wide=!wide;Cursor=Cursors.Default;
+  var to=normal;
+  if(wide){normal=Bounds;to=Screen.FromControl(this).Bounds;}
+  int style=GetWindowLong(Handle,-16);
+  DwmFlush();
+  SetWindowLong(Handle,-16,wide?style&~framed:style|framed);
+  SetWindowPos(Handle,P.Zero,to.X,to.Y,to.Width,to.Height,0x134);  // what it showed until now is not copied
+  Arrange();Update();
  }
  void DrawWindow(Board b){
   var c=b.C;
@@ -1156,7 +1198,7 @@ partial class Frame:Form {
    try{BeginInvoke(beat);}catch(InvalidOperationException){return;}
   }
  }
- // In full screen the bar goes away while the mouse rests, in the window only the arrows do.
+ // In full screen the bar and the pointer go away while the mouse rests, in the window only the arrows do.
  void Watch(){
   bool show=file!=null,free=!editing&&!busy;
   var mouse=Cursor.Position;
@@ -1165,6 +1207,9 @@ partial class Frame:Form {
   if(show&&wide&&free)show=moved||bar.Contains(mouse);
   reveal=show;
   arrows=show&&free&&(wide||moved&&Bounds.Contains(mouse));
+  if(hidden==(wide&&file!=null&&!show))return;
+  hidden=!hidden;
+  if(hidden)Cursor.Hide();else Cursor.Show();
  }
  void Loud(int value){
   value=Math.Max(0,Math.Min(100,value));
@@ -1279,7 +1324,7 @@ partial class Frame:Form {
    return new Bitmap(i);
   }
  }
- void Spin(bool right){photo.Image.RotateFlip(right?RotateFlipType.Rotate90FlipNone:RotateFlipType.Rotate270FlipNone);photo.Invalidate();}
+ void Spin(bool right){photo.Image.RotateFlip(right?RotateFlipType.Rotate90FlipNone:RotateFlipType.Rotate270FlipNone);photo.Fit();}
  void SavePhoto(){
   using(var d=new SaveFileDialog{Filter="PNG|*.png|JPEG|*.jpg",FileName=Path.GetFileNameWithoutExtension(file)+"-rotated"}){
    if(d.ShowDialog()!=DialogResult.OK||Same(d.FileName))return;

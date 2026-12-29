@@ -22,14 +22,17 @@ static partial class Tests {
   }
   string given=Environment.GetEnvironmentVariable("FRAME_FILE");
   if(given!=null){recorded=false;about=given;File.Copy(given,At(name+"0"+Path.GetExtension(given)),true);return At(name+"0"+Path.GetExtension(given));}
-  // Only files of one kind, if that is asked for.
-  string kind=Environment.GetEnvironmentVariable("FRAME_KIND");var able=kind==null?makers:makers.Where(m=>m[2].Split(' ').Contains(kind)).ToArray();
-  var maker=able[r.Next(mute&&kind==null?6:able.Length)];string how=maker[0],codec=how.Split(' ')[0];var into=(kind??(mute?"mp4":maker[2])).Split(' ');
+  // Only files of one kind, or by one maker, if that is asked for.
+  string kind=Environment.GetEnvironmentVariable("FRAME_KIND");var able=kind==null?makers:makers.Where(m=>m[2].Split(' ').Contains(kind)||m[0].StartsWith(kind)).ToArray();
+  var maker=able[r.Next(mute&&kind==null?6:able.Length)];string how=maker[0],codec=how.Split(' ')[0];var into=(kind==null&&mute?"mp4":kind!=null&&maker[2].Split(' ').Contains(kind)?kind:maker[2]).Split(' ');
   int count=r.Next(30,700),keys=new[]{1,12,60,250,900}[r.Next(5)],between=keys<12?0:r.Next(int.Parse(maker[1])+1);
   if(keys==1&&codec.EndsWith("_nvenc"))keys=2;     // the card wants that
   string speed=speeds[r.Next(codec=="mpeg2video"?6:speeds.Length)],ending=into[r.Next(into.Length)];
   bool sound=r.Next(5)>0;
   string file=name+"0."+ending;about=String.Format("{0} pictures of {1} at {2}, keys {3}, between {4}, {5}{6}",count,how.Contains("open")?"libx264 open":codec,speed,keys,between,ending,sound?"":", silent");
+  // Some are for bright monitors. Only VLC shows these.
+  string curve=codec=="libx265"&&Environment.GetEnvironmentVariable("FRAME_VLC")!=null?new[]{"smpte2084","arib-std-b67",null}[count%3]:null;
+  if(curve!=null){about+=", "+curve;how="libx265 -preset ultrafast -x265-params log-level=error:colorprim=bt2020:transfer="+curve+":colormatrix=bt2020nc -vf setparams=color_primaries=bt2020:color_trc="+curve+":colorspace=bt2020nc,format=yuv420p10le";}
   recorded=false;
   File.WriteAllBytes(At(name+"v"),Numbered(count));
   var two=speed.Split('/');double seconds=count/double.Parse(two[0])*(two.Length>1?1001:1);
@@ -126,11 +129,18 @@ static partial class Tests {
   if(!File.Exists(file))return "no log";
   using(var log=new StreamReader(new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))){string all=log.ReadToEnd(),keep=Environment.GetEnvironmentVariable("FRAME_LOG");if(keep!=null)File.WriteAllText(keep,all);return String.Join(" | ",all.Trim().Split('\n').Reverse().Take(5).Select(s=>s.Trim()));}
  }
+ // How much wider than high a film is on the screen. If the file says something else than its pictures, that stands behind it.
+ static double Aspect(string file){
+  using(var p=Tools.Begin(Tools.Ffmpeg,"-hide_banner -i \""+file+"\"",At("x"))){
+   var said=System.Text.RegularExpressions.Regex.Match(p.StandardError.ReadToEnd(),@"DAR (\d+):(\d+)",System.Text.RegularExpressions.RegexOptions.RightToLeft);p.WaitForExit();
+   return said.Success?double.Parse(said.Groups[1].Value)/double.Parse(said.Groups[2].Value):0;
+  }
+ }
  // Looking at films that chance has made: any place, many places in a hurry, and any parts. FRAME_KIND=mkv: those that our
- // own viewer shows a copy of. FRAME_VLC=1: by VLC. It may be one picture off, needs a while for every joint and is not
- // asked for more.
+ // own viewer shows a copy of. FRAME_VLC=1: by VLC, as on a computer without the card. It needs a while for every joint and
+ // is not asked for more than the right picture where it stands still.
  static void Stroll(int seed,int rounds,int only=-1){
-  Twin.Off=Environment.GetEnvironmentVariable("FRAME_VLC")!=null;
+  OwnView.Off=Environment.GetEnvironmentVariable("FRAME_VLC")!=null;
   for(int round=0;round<rounds;round++){
    if(only>=0&&round!=only)continue;
    var r=new Random(seed*1000+round);string about;
@@ -138,10 +148,11 @@ static partial class Tests {
    Console.WriteLine((seed*1000+round)+": "+about);
    Film table;
    try{table=Film.Read(file);}catch(IOException e){if(!about.Contains("without"))throw;Console.WriteLine("   "+e.Message);continue;}  // only its sound is left
-   bool ours=OwnView.Can(table),twin=!ours&&OwnView.Here&&!Twin.Off;if(twin)ours=true;int near=ours?0:1;
+   bool ours=OwnView.Can(table),twin=!ours&&OwnView.Here;if(twin)ours=true;
    // VLC gives the picture itself, and the number in it is not its place if some are missing in the film.
    var names=ours?null:Numbers(file);Func<int,int> place=number=>ours||number<0?number:Array.IndexOf(names,number);Func<int> now=()=>place(sight.Last);
    var f=Player(file,true);Func<Viewer> view=()=>(Viewer)Peek(f,"view");
+   if(!ours)sight.Aspect=Aspect(file);
    var opened=Stopwatch.StartNew();
    if(!Wait(twin?40:8,()=>(bool)Peek(f,"editing")&&sight.Last>=0&&(!twin||view()==Peek(f,"own")&&((OwnView)view()).Shown>=0))||(view()==Peek(f,"own"))!=ours){
     // Such a stream does not tell which of its first pictures can be shown, if those that they refer to are not there any more.
@@ -150,7 +161,7 @@ static partial class Tests {
     if(bad>0)Saved(file);
     sight.Owner=null;f.Close();continue;
    }
-   var film=f.film;int wrong=0;var took=new List<double>();var watch=new Stopwatch();string copy=null;
+   var film=f.film;int wrong=0,faults=bad;var took=new List<double>();var watch=new Stopwatch();string copy=null;
    if(twin){
     copy=((OwnView)view()).Twin.Path;double after=opened.Elapsed.TotalMilliseconds;int[] a=Numbers(file),b=Numbers(copy);
     string keep=Environment.GetEnvironmentVariable("FRAME_TWIN");if(keep!=null){File.Copy(file,keep+Path.GetExtension(file),true);File.Copy(copy,keep+".mp4",true);}
@@ -159,17 +170,21 @@ static partial class Tests {
    for(int i=0;i<14;i++){
     int n=i==0?film.Count-1:r.Next(film.Count);
     watch.Restart();Note("ask for "+n);f.Show(n);
-    bool good=Wait(1.5,()=>Math.Abs(now()-n)<=near);
+    bool good=Wait(ours?1.5:5,()=>now()==n);
     took.Add(watch.Elapsed.TotalMilliseconds);
     Wait(ours?.03:.4);
-    if(!good||Math.Abs(now()-n)>near){wrong++;Console.WriteLine("   asked for "+n+", got "+now()+(view().Playing?", and it plays":""));}
+    if(!good||now()!=n){
+     Console.WriteLine("   asked for "+n+", got "+now()+(view().Playing?", and it plays":"")+(ours?"":String.Format(", still {0}, {1} read, end {2}, lame {3}, copy {4}",sight.Stood.Shown,((System.Collections.ICollection)Peek(sight.Stood,"have")).Count,Peek(sight.Stood,"end"),Peek(sight.Stood,"lame"),view().Twin!=null)));
+     if(++wrong==3)break;
+    }
    }
-   Expect(wrong==0,"any picture",took.Average().ToString("0")+" ms, "+took.Max().ToString("0")+" at most");
+   var other=ours?null:view().Twin;
+   Expect(wrong==0,"any picture",took.Average().ToString("0")+" ms, "+took.Max().ToString("0")+" at most"+(other==null?film.Loose&&!ours?", without a copy":"":String.Format(", {0} of {1} key frames are places to go to",other.Key.Count(k=>k),film.Key.Count(k=>k))));
    int last=0;wrong=0;
    for(int again=0;again<3;again++){
     for(int i=0;i<25;i++){f.Show(last=r.Next(film.Count),true);Wait(r.Next(12)/1000.0);}
     f.Show(last);
-    if(!Wait(1.5,()=>Math.Abs(now()-last)<=near)){wrong++;Console.WriteLine("   ended at "+last+", got "+now());}
+    if(!Wait(ours?1.5:5,()=>now()==last)){wrong++;Console.WriteLine("   ended at "+last+", got "+now());}
    }
    Expect(wrong==0,"in a hurry");
    // Parts of less than half a second.
@@ -181,7 +196,7 @@ static partial class Tests {
    sight.Taken();watch.Restart();bool ran=view().Playing;
    Call(f,"PlayParts");
    double should=parts.Sum(p=>film.At(p.To)-film.At(p.From))/1e6;int end=parts[parts.Length-1].To-1;
-   bool done=Wait(should+2.5+(ours?0:.3*parts.Length),()=>Math.Abs(now()-end)<=near&&!view().Playing);double lasted=watch.Elapsed.TotalSeconds;
+   bool done=Wait(should+2.5+(ours?0:.3*parts.Length),()=>now()==end&&!view().Playing);double lasted=watch.Elapsed.TotalSeconds;
    var all=sight.Taken().Select(s=>place(s.Number)).ToList();
    int foreign=all.Count(n=>!parts.Any(p=>p.Has(n))),back=Enumerable.Range(1,Math.Max(0,all.Count-1)).Count(i=>all[i]<all[i-1]);
    var missed=parts.Where(p=>p.Count/film.Speed>.05&&!all.Concat(new[]{parts[0].From}).Any(n=>p.Has(n))).Select(p=>p.From+"-"+p.To).ToList();
@@ -193,6 +208,7 @@ static partial class Tests {
    if(sight.Apart>0)Expect(false,"both count from the same moment");
    sight.Owner=null;f.Close();Wait(.05);
    if(copy!=null&&File.Exists(copy))Expect(false,"the copy is taken away");
+   if(bad>faults)Saved(file);
   }
  }
 
@@ -226,6 +242,66 @@ static partial class Tests {
    for(int i=0;i<got.Length;i++){int d=Math.Abs(got[i]-before[i]);off+=d;most=Math.Max(most,d);}
    off/=got.Length;
    Expect(off<(quality==1?3:2),kind[0]+" ("+said+") as "+(Quality)quality,String.Format("{0}x{1} ({2}), {3:0.0} of 255 apart, {4} at most",made.Width,made.Height,after,off,most));
+  }
+ }
+
+ // Where VLC plays a film, the picture that stands still comes from ffmpeg. It has to have the same colours. This is what VLC 3
+ // calculates on an ordinary monitor (d3d11_shaders.c), from the red, green and blue that are stored to those on the screen.
+ // It has the same curve for bt709 and smpte170m. That of a monitor stays as it is, even if the primaries are others. Whatever
+ // is darker than black is cut off before the curve, what is brighter than white only behind it.
+ static double[] ByVlc(double[] c,string primaries,string curve){
+  double[] to=primaries=="bt2020"?new[]{1.660491,-.587641,-.072850,-.124550,1.132900,-.008349,-.018151,-.100579,1.118730}:primaries=="smpte170m"?new[]{.939542,.050181,.010277,.017772,.965793,.016435,-.001622,-.004370,1.005991}:
+   primaries=="bt470bg"?new[]{1.044043,-.044043,0,0,1,0,0,.011793,.988207}:new double[]{1,0,0,0,1,0,0,0,1};
+  Func<double,double> hable=x=>(x*(.15*x+.05)+.004)/(x*(.15*x+.5)+.06)-.02/.3,dark=v=>v;double[] light;double shown=2.2;
+  if(curve=="smpte2084"){light=c.Select(v=>{double p=Math.Pow(v,32/2523.0);return 100*Math.Pow(Math.Max(p-3424/4096.0,0)/(2413/128.0-2392/128.0*p),16384/2610.0);}).ToArray();dark=v=>hable(v)/hable(11.2);}
+  else if(curve=="arib-std-b67"){
+   light=c.Select(v=>v<=.5?4*v*v:Math.Exp((v-.55991073)/.17883277)+.28466892).ToArray();
+   double all=Math.Pow(2000*(.2627*light[0]+.6780*light[1]+.0593*light[2]),.2);light=light.Select(v=>v*all/10).ToArray();dark=v=>hable(v)/hable(11.2);
+  }else if(curve=="bt470m"){light=c;shown=1;}
+  else light=c.Select(v=>Math.Pow(v,curve=="bt470bg"?2.8:1/.45)).ToArray();
+  return Enumerable.Range(0,3).Select(i=>255*Math.Pow(Math.Max(0,Math.Min(1,dark(Math.Max(0,to[3*i]*light[0]+to[3*i+1]*light[1]+to[3*i+2]*light[2])))),1/shown)).ToArray();
+ }
+ static void Paused(){
+  // The name, the size, the matrix, the primaries, the curve, the range and the pixels. What it does not say, VLC takes from its height.
+  foreach(var kind in new[]{"said 1280 720 bt709 bt709 bt709 tv yuv420p","unsaid 1280 720 bt709 bt709 - tv yuv420p","unsaid 1136 640 bt709 bt709 - tv yuv420p","unsaid 1024 576 smpte170m bt470bg - tv yuv420p","unsaid 640 480 smpte170m smpte170m - tv yuv420p",
+   "said 640 480 bt709 bt709 bt709 tv yuv420p","said 640 480 smpte170m smpte170m smpte170m tv yuv420p","said 720 576 bt470bg bt470bg bt470bg tv yuv420p","said 1280 720 bt709 bt709 bt470bg tv yuv420p","said 1280 720 smpte170m smpte170m bt470m tv yuv420p",
+   "full 1280 720 smpte170m smpte170m smpte170m pc yuv420p","deep 1280 720 bt2020nc bt2020 bt709 tv yuv420p10le","bright 1280 720 bt2020nc bt2020 smpte2084 tv yuv420p10le","television 1280 720 bt2020nc bt2020 arib-std-b67 tv yuv420p10le",
+   "red-green-blue 1280 720 gbr bt709 - pc gbrp","red-green-blue 640 480 gbr smpte170m - pc gbrp"}.Select(s=>s.Split(' '))){
+   int w=int.Parse(kind[1]),h=int.Parse(kind[2]);string matrix=kind[3],curve=kind[5],pixels=kind[7],file=At(matrix=="gbr"?"paused.mkv":"paused.mp4");bool deep=pixels.EndsWith("10le"),full=kind[6]=="pc",said=curve!="-";
+   double most=curve=="smpte2084"?.75:1,kr=matrix=="bt709"?.2126:matrix=="bt2020nc"?.2627:.299,kb=matrix=="bt709"?.0722:matrix=="bt2020nc"?.0593:.114,unit=deep?4:1,low=full?0:16*unit,high=full?255*unit:219*unit,wide=full?255*unit:224*unit;
+   // 64 colours beside each other, and what is left of them in the numbers of the file.
+   var colors=Enumerable.Range(0,64).Select(i=>new[]{i%4,i/4%4,i/16}.Select(n=>n*most/3).ToArray()).ToArray();
+   var stored=colors.Select(c=>{
+    if(matrix=="gbr")return new[]{c[1],c[2],c[0]}.Select(v=>Math.Round(255*v)).ToArray();
+    double y=kr*c[0]+(1-kr-kb)*c[1]+kb*c[2];return new[]{low+high*y,128*unit+wide*(c[2]-y)/2/(1-kb),128*unit+wide*(c[0]-y)/2/(1-kr)}.Select(v=>Math.Min(256*unit-1,Math.Round(v))).ToArray();
+   }).ToArray();
+   var raw=new MemoryStream();
+   for(int plane=0;plane<3;plane++){
+    int less=plane>0&&matrix!="gbr"?2:1;
+    for(int y=0;y<h/less;y++)for(int x=0;x<w/less;x++){int v=(int)stored[y*less*8/h*8+x*less*8/w][plane];raw.WriteByte((byte)v);if(deep)raw.WriteByte((byte)(v>>8));}
+   }
+   File.WriteAllBytes(At("paused.raw"),raw.ToArray());
+   Ask("-f rawvideo -pix_fmt "+pixels+" -s "+w+"x"+h+" -r 10 -i paused.raw -vf loop=9:1:0,setparams="+(said?"range="+kind[6]+":colorspace="+matrix+":color_primaries="+kind[4]+":color_trc="+curve:"range=unknown:color_primaries=unknown:color_trc=unknown"+(matrix=="gbr"?"":":colorspace=unknown"))+
+    " -c:v "+(matrix=="gbr"?"libx264rgb -qp 0":deep?"libx265 -preset ultrafast -x265-params log-level=error:lossless=1 -tag:v hvc1":"libx264 -preset ultrafast -qp 0")+" "+file);
+   var film=Film.Read(file);double off=0,worst=0;int all=0;string where="";
+   using(var form=new System.Windows.Forms.Form{ClientSize=new System.Drawing.Size(961,541)}){
+    var stills=new Stills();form.Controls.Add(stills.Panel);IntPtr handle=form.Handle;handle=stills.Panel.Handle;
+    if(!Wait(8,()=>stills.Show(film,3,false))){Expect(false,kind[0]+" "+h,"there is no picture");stills.Dispose();continue;}
+    var b=(System.Drawing.Bitmap)Peek(stills,"held");double width=Math.Min(b.Width,b.Height*w/(double)h),height=width*h/w;
+    for(int i=0;i<64;i++){
+     var s=stored[i];double[] c;
+     if(matrix=="gbr")c=new[]{s[2]/255,s[0]/255,s[1]/255};
+     else{
+      // Black is always 16 for VLC, whatever the film says, and its green of BT.2020 is not the right one.
+      double y=(s[0]-16*unit)/219/unit,cb=(s[1]-128*unit)/224/unit,cr=(s[2]-128*unit)/224/unit;
+      c=new[]{y+2*(1-kr)*cr,y-(2*kb*(1-kb)*cb+2*kr*(1-kr)*cr)/(1-kr-kb)*(deep?.678:1),y+2*(1-kb)*cb};
+     }
+     var should=ByVlc(c.Select(v=>Math.Max(0,v)).ToArray(),kind[4],said?curve:h>576?"bt709":"bt470m");var p=b.GetPixel((int)((b.Width-width)/2+(i%8+.5)*width/8),(int)((b.Height-height)/2+(i/8+.5)*height/8));var got=new double[]{p.R,p.G,p.B};
+     for(int k=0;k<3;k++,all++){double d=Math.Abs(got[k]-should[k]);off+=d;if(d>worst){worst=d;where=String.Join(" ",should.Select(v=>v.ToString("0")))+" is "+String.Join(" ",got);}}
+    }
+    stills.Dispose();
+   }
+   Expect(off/all<1.5&&worst<12,kind[0]+" "+h+" ("+(said?matrix+" "+kind[4]+" "+curve:"nothing said")+")",String.Format("{0:0.0} of 255 apart, {1:0} at most: {2}",off/all,worst,where));
   }
  }
 

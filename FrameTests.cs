@@ -428,11 +428,17 @@ static partial class Tests {
     case "stroll":Stroll(number,args.Length>2?int.Parse(args[2]):4,args.Length>3?int.Parse(args[3]):-1);break;
     // The same with films that our own viewer shows a copy of.
     case "copies":Environment.SetEnvironmentVariable("FRAME_KIND",new[]{"mkv","webm","ts","avi","flv","ogv","mpg","wmv","vob","m2ts"}[number%10]);goto case "stroll";
+    // As on a computer without the card.
+    case "vlc":Environment.SetEnvironmentVariable("FRAME_VLC","1");Environment.SetEnvironmentVariable("FRAME_KIND",new[]{"mp4","mov","mkv","webm","ts","avi","flv","ogv","mpg","wmv","vob","m2ts"}[number%12]);goto case "stroll";
     case "tints":Tints(number);break;
+    case "paused":Paused();break;
+    case "whole":Whole(number);break;
+    case "mouse":Mouse();break;
+    case "drawn":Drawn();break;
     case "look":Look(args[1]);break;
     case "many":Many(args[1],args.Length>2?int.Parse(args[2]):0);break;
     case "pictures":Pictures(args[1],args[2]);break;
-    default:Console.WriteLine("film, parts, save 0-3, direct 0-2, play 0-1, hand 0-3, tints 0-3, speed <film>, load <film>, look <folder>, many <film> <quality>, chance <seed> <rounds>, clips <seed> <rounds>, stroll <seed> <rounds>, copies <seed> <rounds>, pictures <film> <folder>");return 1;
+    default:Console.WriteLine("film, parts, save 0-3, direct 0-2, play 0-4, hand 0-3, tints 0-3, paused, whole 0-1, mouse, drawn, speed <film>, load <film>, look <folder>, many <film> <quality>, chance <seed> <rounds>, clips <seed> <rounds>, stroll <seed> <rounds>, copies <seed> <rounds>, vlc <seed> <rounds>, pictures <film> <folder>");return 1;
    }
   }catch(Exception e){Expect(false,args.Length>0?args[0]:"",e);}
   finally{try{Directory.Delete(own,true);}catch(IOException){}}

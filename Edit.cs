@@ -57,15 +57,14 @@ partial class Frame {
   try{made=await Task.Run(()=>Twin.Make(mine,stop.Token));}catch(Exception){}
   if(made==null)return;                            // VLC goes on showing it
   if(IsDisposed||film!=mine||view!=other){Twin.Drop(made.Path);return;}
-  bool play=view.Playing;view.Close();view=own;Choose();
-  own.Twin=made;view.Film=film;view.Sound(volume,voice);view.Open(made.Path,place,play);told=-1;
+  bool play=view.Playing;
+  if(OwnView.Can(made)){view.Close();view=own;Choose();}  // otherwise it is VLC again, and the picture that it shows can stay
+  view.Twin=made;view.Film=film;view.Sound(volume,voice);view.Open(made.Path,place,play);told=-1;
  }
  void Alone(){
   if(copying!=null)copying.Cancel();
   copying=null;
-  if(own.Twin==null)return;
-  own.Close();
-  Twin.Drop(own.Twin.Path);own.Twin=null;
+  foreach(var v in new Viewer[]{own,other})if(v.Twin!=null){v.Close();Twin.Drop(v.Twin.Path);v.Twin=null;}
  }
  void Forget(){
   Alone();

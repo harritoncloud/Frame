@@ -89,7 +89,7 @@ Screenshots and recordings show the menu and the statistics, and recordings also
 
 Frame plays videos and photos from Explorer in full screen. The arrows on both sides switch to the next or previous file in the folder. A clip with a separate microphone track plays and exports with or without your voice.
 
-The graphics card shows MP4 and MOV files with H.264, HEVC and AV1. LibVLC plays all others. While you cut one of those, a temporary copy shows every picture exactly. It is made in the background on computers with an NVIDIA card and is deleted when you open another file or close the player. Your file is what gets cut.
+An NVIDIA graphics card plays MP4 and MOV files with H.264, HEVC and AV1. LibVLC plays all others, and on computers without such a card it plays everything. When you pause in the editor, you always see exactly the picture at the mark. FFmpeg reads it from your file while LibVLC plays. With an NVIDIA card, and for MPEG streams such as TS on every computer, a temporary copy is made in the background so that this goes faster. It is deleted when you open another file or close the player. Your own file is what gets cut.
 
 ### Cutting
 
@@ -127,7 +127,8 @@ Open photos including WebP, HEIC, HEIF and AVIF, rotate them, then save a PNG or
 | Space | Play or pause |
 | Left / Right | Seek five seconds |
 | Page Up / Page Down | Previous or next file |
-| F11 | Full screen |
+| Up / Down or the mouse wheel | Volume |
+| F11 or a double click | Full screen |
 | Esc | Leave the editor or full screen |
 
 ## Build on Windows
