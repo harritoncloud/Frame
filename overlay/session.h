@@ -67,6 +67,7 @@ public:
     struct Statistics {
         int64_t images = 0, frames = 0, repeated = 0;
         int64_t live = 0, fresh = 0;  // the frames while somebody played or recorded, and those of them that show something new
+        int64_t left = 0;     // images of the monitor that Windows left out in that time, because the card or this program was not done with the last one
         int64_t skipped = 0;  // frames that are missing in the output
         int64_t stalled = 0;  // those of them that passed while this program did not get to run; for the others the encoder had no room
         double delay = 0;     // average time from the screen to this program, ms
@@ -79,7 +80,7 @@ private:
     void capture();
     void draw();
     void take(double due);
-    bool send();
+    void send();
     Ticks momentOf(int64_t index) const { return origin_ + Ticks(std::llround(index * interval_)); }
     HMONITOR monitor_;
     Listener listener_;

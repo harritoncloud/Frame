@@ -187,6 +187,7 @@ Session::Session(HMONITOR monitor, const VideoConfig& video, const SoundConfig& 
     config.mode = video.mode;
     // A game may keep the card busy, so half of what the encoder can do is the limit for the better preset.
     config.preset = w * double(h) * fps > 600e6 ? 2 : 4;
+    config.apart = true;
     converter_ = std::make_unique<Converter>(desktop_->device(), w, h);
     encoder_ = std::make_unique<VideoEncoder>(desktop_->device(), config, [this](EncodedFrame&& f) {
         VideoPacket packet{std::move(f.data), f.index, f.key, momentOf(f.index)};
@@ -209,8 +210,8 @@ Session::~Session() {
     encoder_.reset();
     sound_.reset();
     auto s = statistics();
-    logLine("session ended: %lld screen images, %lld frames, %lld skipped (%lld stalled), %lld repeated, %lld of %lld new with a game or a recording, screen delay %.2f ms, longest wait %.1f ms, off the beat %.0f %%, up to %zu pictures in the encoder",
-            s.images, s.frames, s.skipped, s.stalled, s.repeated, s.fresh, s.live, s.delay, s.lateness, s.wander * 100, deepest);
+    logLine("session ended: %lld screen images, %lld frames, %lld skipped (%lld stalled), %lld repeated, %lld of %lld new with a game or a recording, where Windows left out %lld images, screen delay %.2f ms, longest wait %.1f ms, off the beat %.0f %%, up to %zu pictures in the encoder",
+            s.images, s.frames, s.skipped, s.stalled, s.repeated, s.fresh, s.live, s.left, s.delay, s.lateness, s.wander * 100, deepest);
 }
 
 void Session::setActive(bool active) {
@@ -236,7 +237,7 @@ Session::Statistics Session::statistics() {
     return stats_;
 }
 
-// Draws for the encoder what the monitor shows. The card does not start with it before something is sent off.
+// Draws for the encoder what the monitor shows. The card begins with it at once, because Windows waits for its picture.
 void Session::draw() {
     ID3D11ShaderResourceView* image = desktop_->image();
     VideoEncoder::Input* to = taken_ ? encoder_->input() : picture_;
@@ -251,6 +252,7 @@ void Session::draw() {
         appliedShape_ = desktop_->shapeVersion();
     }
     converter_->toNv12(image, drawPointer_ ? desktop_->pointer() : nullptr, to->luma.Get(), to->chroma.Get(), sharp_);
+    encoder_->complete(to);
     picture_ = to;
     taken_ = false;
 }
@@ -269,10 +271,8 @@ void Session::take(double due) {
     last_ = index;
 }
 
-// The card starts with everything that has been drawn, too. False if there was nothing to send.
-bool Session::send() {
+void Session::send() {
     const int64_t second = (rate_ + frame_ / 2) / frame_;
-    bool any = false;
     for (auto& m : moments_) {
         Ticks wanted = keyFrom_;
         const bool asked = momentOf(m.index) >= wanted && keyFrom_.compare_exchange_strong(wanted, INT64_MAX);
@@ -281,7 +281,6 @@ bool Session::send() {
         const bool sent = encoder_->submit(m.picture, m.index, key);
         if (sent && key) key_ = m.index;
         if (!sent && asked) requestKey(wanted);
-        any |= sent;
         std::lock_guard guard(statisticsLock_);
         if (sent) {
             stats_.frames++;
@@ -289,7 +288,6 @@ bool Session::send() {
         } else stats_.skipped++;
     }
     moments_.clear();
-    return any;
 }
 
 // There are two ways to look at the monitor. The thrifty one is for the desktop: the thread sleeps and looks once for
@@ -299,7 +297,8 @@ bool Session::send() {
 // screen on which nothing moves. Then several moments are dealt with at once. Above all it is for games and recordings:
 // a game leaves the card little time, and what is drawn here has to be finished before the next image, or Windows leaves
 // that one out. Whoever begins only halfway between two images loses every second one. In CS2 that made 72 different
-// pictures a second instead of 120.
+// pictures a second instead of 120. For the same reason the encoder has a device of its own: as long as it shared this
+// one, every drawing had to wait for the pictures it was still busy with, and with the card full 40 of 120 were new.
 void Session::capture() {
     ComThread com;
     ThreadBoost boost(L"Capture", L"Frame screen capture");
@@ -398,6 +397,7 @@ void Session::capture() {
                 shown = news.time;
                 std::lock_guard guard(statisticsLock_);
                 stats_.images++;
+                if (!sparing_) stats_.left += news.left;
                 stats_.wander = wander;
                 if (follow) stats_.delay += (double(t - news.time) / kMs - stats_.delay) / std::min<int64_t>(stats_.images, 200);
             }
@@ -414,9 +414,6 @@ void Session::capture() {
                 due = origin_ + std::ceil((t - origin_) / interval_) * interval_;
             } else if (open && !follow) step();
             else while (due + kPatience <= t) step();
-            // What has been drawn has to be on its way before Windows gets its picture back.
-            if (!send() && changed) desktop_->context()->Flush();
-            if (encoder_->failed()) throw Failure{E_FAIL, "the encoder stopped"};
 
             if (!wanted.done) {
                 std::lock_guard guard(snapshotLock_);
@@ -427,7 +424,10 @@ void Session::capture() {
                 shot = grab(*desktop_, drawPointer_ && wanted.pointer);
                 shotDone = std::exchange(wanted.done, {});
             }
+            // Windows gets its picture back before anything else, and whatever is drawn from it is on its way by now.
             desktop_->release();
+            send();
+            if (encoder_->failed()) throw Failure{E_FAIL, "the encoder stopped"};
             // Nothing moves, and somebody still needs the picture. Whoever opens the monitor again gets all of it, though it takes a moment.
             if ((wanted.done && t - wantedAt > 15 * kMs) || (missed_ && t - missed_ > 50 * kMs)) {
                 desktop_->close();

@@ -4,23 +4,13 @@
 #include <condition_variable>
 #include <span>
 #include "vsScreen.h"
-#include "psStored.h"
-#include "psBegin.h"
-#include "psLow.h"
-#include "psMoments.h"
-#include "psLine.h"
-#include "psColour.h"
-#include "psMissing.h"
-#include "psAgain.h"
-#include "psSoft.h"
 #include "psBand.h"
 #include "psPower.h"
-#include "psGain.h"
-#include "psSame.h"
+#include "psMore.h"
+#include "psStored.h"
 #include "psLower.h"
 #include "psWide.h"
-#include "psTallLuma.h"
-#include "psTallColour.h"
+#include "psTall.h"
 
 // ---------------------------------------------------------------- pipes
 
@@ -201,21 +191,24 @@ bool cutFilm(const std::wstring& path, std::vector<FilmPart> parts, FilmPipe& ou
 
 // ---------------------------------------------------------------- pictures for YouTube
 
-// YouTube gives a film few bits, takes the faint texture away first, and stores colour at half the size. So a film gets
-// better when it is enlarged, because 8K gets the most bits, and when two things are done before.
-// Colour: the colour of every point is found again from its brightness, by the straight line that joins brightness and
-// colour around it, as far as they really go together, and kept in agreement with what was stored. The light of a point
-// stays what it was.
-// Texture: it is taken apart by fineness into three bands. Each is made stronger by as much as the site and the scaling of
-// the browser will take away, which depends on how strong it is around the point. The factors were fitted to pictures that
-// had gone through an imitation of the site.
-static const float kGains[6][7] = {
-    {1.000f, 1.899f, 2.588f, 2.180f, 1.813f, 1.599f, 1.439f},   // brightness, details of 1, 2 and 4 points;
-    {1.000f, 1.908f, 1.428f, 0.970f, 0.882f, 0.877f, 0.884f},   // for the strengths 0.2, 0.4, 0.8 to 12.8 of 255
-    {1.000f, 1.162f, 1.051f, 0.970f, 0.960f, 0.967f, 0.974f},
-    {1.000f, 1.343f, 1.435f, 1.485f, 1.509f, 1.419f, 1.458f},   // colour, the same
-    {1.000f, 1.475f, 1.744f, 1.681f, 1.414f, 1.216f, 1.161f},
-    {1.000f, 1.256f, 1.334f, 1.216f, 1.096f, 1.041f, 1.041f}};
+// The site makes smaller versions of every film, and blurs it a little when it does. A film is enlarged here in just such a
+// way that the blur undoes it: what comes out is the picture as it was, also in the version with 1440 lines. For that,
+// brightness and colour stay in the sizes in which they were stored. What the site's encoder takes away afterwards is not
+// known here, the player has added it to the picture before, see Export.cs.
+// What becomes of seven points in a row when there are to be three for each: the weights for the left one, the middle one
+// and the right one. The site makes it a third as large with Keys' cubic curve, a = -0.5, drawn out over twelve points.
+static const float kThree[3][7] = {
+    {-0.00416f, -0.07706f, 0.29958f, 0.95367f, -0.29084f, 0.11164f, 0.00716f},
+    {-0.05505f, 0.12880f, -0.20680f, 1.26610f, -0.20680f, 0.12880f, -0.05505f},
+    {0.00716f, 0.11164f, -0.29084f, 0.95367f, 0.29958f, -0.07706f, -0.00416f}};
+// What is added to the brightness if the film shall look crisper: a share of its detail, which depends on how fine it is and
+// on how strong it is around the point. Edges are then as steep on YouTube as they were in the recording, and the finest
+// detail is nearly as strong. The faintest stays as it is, next to nothing of it arrives in any case. With twice as much the
+// picture is less like the recording and looks sharpened.
+static const float kMore[3][7] = {
+    {0.0000f, 0.0000f, 0.0000f, 0.0375f, 0.0750f, 0.0875f, 0.0875f},   // details of 1, 2 and 4 points;
+    {0.0000f, 0.4000f, 0.3000f, 0.1375f, 0.0625f, 0.0300f, 0.0100f},   // for the strengths 0.2, 0.4, 0.8 to 12.8 of 255
+    {0.0000f, 0.1250f, 0.0750f, 0.0375f, 0.0125f, 0.0000f, 0.0000f}};
 // Premiere smooths the stored colour of every film it writes and moves it by half a point to the left and a quarter up.
 static const float kPremiere[25] = {
     -0.00330f, -0.00435f, 0.00300f, -0.00730f, 0.00115f,
@@ -228,56 +221,32 @@ Enlarger::Enlarger(ID3D11Device* device, const Plan& plan) : plan_(plan), device
     device->GetImmediateContext(&context_);
     check(device->CreateVertexShader(vsScreen, sizeof vsScreen, nullptr, &screen_), "vertex shader");
     auto pixel = [&](const BYTE* code, size_t size, ComPtr<ID3D11PixelShader>& to) { check(device->CreatePixelShader(code, size, nullptr, &to), "pixel shader"); };
-    pixel(psStored, sizeof psStored, stored_);
-    pixel(psBegin, sizeof psBegin, begin_);
-    pixel(psLow, sizeof psLow, low_);
-    pixel(psMoments, sizeof psMoments, moments_);
-    pixel(psLine, sizeof psLine, line_);
-    pixel(psColour, sizeof psColour, colour_);
-    pixel(psMissing, sizeof psMissing, missing_);
-    pixel(psAgain, sizeof psAgain, again_);
-    pixel(psSoft, sizeof psSoft, soft_);
     pixel(psBand, sizeof psBand, band_);
     pixel(psPower, sizeof psPower, power_);
-    pixel(psGain, sizeof psGain, gain_);
-    pixel(psSame, sizeof psSame, same_);
+    pixel(psMore, sizeof psMore, more_);
+    pixel(psStored, sizeof psStored, stored_);
     pixel(psLower, sizeof psLower, lower_);
     pixel(psWide, sizeof psWide, wide_);
-    pixel(psTallLuma, sizeof psTallLuma, tallLuma_);
-    pixel(psTallColour, sizeof psTallColour, tallColour_);
-    D3D11_SAMPLER_DESC sampler{D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP};
-    sampler.MaxLOD = D3D11_FLOAT32_MAX;
-    check(device->CreateSamplerState(&sampler, &smooth_), "sampler");
+    pixel(psTall, sizeof psTall, tall_);
     D3D11_BLEND_DESC blend{};
     blend.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, 15};
     check(device->CreateBlendState(&blend, &add_), "blend state");
     const D3D11_BUFFER_DESC buffer{sizeof(Settings), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
     check(device->CreateBuffer(&buffer, nullptr, &buffer_), "constant buffer");
-    for (int band = 0; band < 3; band++)
-        for (int i = 0; i < 7; i++) settings_.gains[band * 7 + i][0] = kGains[band][i], settings_.gains[band * 7 + i][1] = kGains[band + 3][i];
+    for (int i = 0; i < 21; i++) settings_.more[i][0] = kMore[i / 7][i % 7];
     for (int i = 0; i < 25; i++) settings_.back[i][0] = kPremiere[i];
+    for (int i = 0; i < 21; i++) settings_.three[i][0] = kThree[i / 7][i % 7];
     settings_.moved = plan.premiere;
 
-    const int w = plan.width, h = plan.height;
-    const DXGI_FORMAT four = DXGI_FORMAT_R16G16B16A16_FLOAT, two = DXGI_FORMAT_R16G16_FLOAT, exact = DXGI_FORMAT_R32G32B32A32_FLOAT;
-    for (int i = 0; i < 3; i++) planes_[i] = layer(i ? w / 2 : w, i ? h / 2 : h, DXGI_FORMAT_R8_UNORM, true);
-    tint_ = layer(w / 2, h / 2, DXGI_FORMAT_R32G32_FLOAT);
-    for (auto& l : work_) l = layer(w, h, four);
-    if (plan.improve) {
-        half_ = layer(w / 2, h / 2, exact);
-        for (auto& l : moment_) l = layer(w / 2, h / 2, exact);
-        for (auto& l : lines_) l = layer(w / 2, h / 2, exact);
-        found_ = layer(w, h, two);
-        lost_ = layer(w / 2, h / 2, two);
-        for (auto& l : now_) l = layer(w, h, four);
-        spread_ = layer(w, h, four);
-        part_ = layer(w, h, four);
-        strength_ = layer(w, h, four);
-        sum_ = layer(w, h, four);
+    for (int i = 0; i < 3; i++) planes_[i] = layer(i ? plan.width / 2 : plan.width, i ? plan.height / 2 : plan.height, DXGI_FORMAT_R8_UNORM, true);
+    if (plan.crisp) {
+        for (auto& l : left_) l = layer(plan.width, plan.height, DXGI_FORMAT_R16_UNORM);
+        for (Layer* l : {&taken_, &strength_, &added_}) *l = layer(plan.width, plan.height, DXGI_FORMAT_R16_FLOAT);
     }
-    lowered_ = layer(w, h, two);
-    wideLuma_ = layer(plan.toWidth, h, DXGI_FORMAT_R16_FLOAT);
-    wideColour_ = layer(plan.toWidth / 2, h, two);
+    colours_ = layer(plan.width / 2, plan.height / 2, DXGI_FORMAT_R16G16_FLOAT);
+    lowered_ = layer(plan.width / 2, plan.height / 2, DXGI_FORMAT_R16G16_FLOAT);
+    rows_[0] = layer(plan.toWidth, plan.height, DXGI_FORMAT_R16_FLOAT);
+    rows_[1] = layer(plan.toWidth / 2, plan.height / 2, DXGI_FORMAT_R16G16_FLOAT);
 }
 
 Enlarger::Layer Enlarger::layer(int w, int h, DXGI_FORMAT format, bool filled) {
@@ -292,32 +261,17 @@ Enlarger::Layer Enlarger::layer(int w, int h, DXGI_FORMAT format, bool filled) {
     return l;
 }
 
-void Enlarger::set(int32_t x, int32_t y, int band) {
-    settings_.way[0] = x;
-    settings_.way[1] = y;
-    settings_.band = band;
-    context_->UpdateSubresource(buffer_.Get(), 0, nullptr, &settings_, 0, 0);
-}
-
-void Enlarger::size(int w, int h, int toW, int toH) {
-    settings_.size[0] = (float)w;
-    settings_.size[1] = (float)h;
-    settings_.made[0] = (float)toW;
-    settings_.made[1] = (float)toH;
-    set(0, 0);
-}
-
 void Enlarger::pass(const ComPtr<ID3D11PixelShader>& shader, std::initializer_list<const Layer*> to, std::initializer_list<const Layer*> from, bool add) {
-    ID3D11ShaderResourceView* images[4] = {};
+    ID3D11ShaderResourceView* images[2] = {};
     ID3D11RenderTargetView* targets[2] = {};
-    context_->PSSetShaderResources(0, 4, images);  // nothing can be read and drawn at the same time
+    context_->PSSetShaderResources(0, 2, images);  // nothing can be read and drawn at the same time
     UINT n = 0;
     for (auto l : to) targets[n++] = l->target.Get();
     context_->OMSetRenderTargets(n, targets, nullptr);
     context_->OMSetBlendState(add ? add_.Get() : nullptr, nullptr, 0xFFFFFFFF);
     n = 0;
-    for (auto l : from) images[n++] = l->view.Get();
-    context_->PSSetShaderResources(0, 4, images);
+    for (auto l : from) images[n++] = l ? l->view.Get() : nullptr;  // where nothing is, a shader reads 0
+    context_->PSSetShaderResources(0, 2, images);
     const D3D11_VIEWPORT view{0, 0, (float)(*to.begin())->width, (float)(*to.begin())->height, 0, 1};
     context_->RSSetViewports(1, &view);
     context_->PSSetShader(shader.Get(), nullptr, 0);
@@ -325,7 +279,6 @@ void Enlarger::pass(const ComPtr<ID3D11PixelShader>& shader, std::initializer_li
 }
 
 void Enlarger::draw(const uint8_t* picture, ID3D11RenderTargetView* luma, ID3D11RenderTargetView* chroma) {
-    const int w = plan_.width, h = plan_.height, W = plan_.toWidth, H = plan_.toHeight;
     for (auto& plane : planes_) {
         D3D11_MAPPED_SUBRESOURCE map;
         check(context_->Map(plane.texture.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map), "picture");
@@ -337,51 +290,39 @@ void Enlarger::draw(const uint8_t* picture, ID3D11RenderTargetView* luma, ID3D11
     context_->VSSetShader(screen_.Get(), nullptr, 0);
     ID3D11Buffer* buffer = buffer_.Get();
     context_->PSSetConstantBuffers(0, 1, &buffer);
-    ID3D11SamplerState* sampler = smooth_.Get();
-    context_->PSSetSamplers(0, 1, &sampler);
-    size(w, h, w, h);
-    pass(stored_, {&tint_}, {&planes_[1], &planes_[2]});
-    pass(begin_, {&work_[0]}, {&planes_[0], &tint_});
-    const Layer* ready = &work_[0];
-    if (plan_.improve) {
-        // Twice, because the brightness that goes with the new colour is a new one, too.
-        for (int i = 0; i < 2; i++) {
-            pass(low_, {&half_}, {&work_[i], &tint_});
-            pass(moments_, {&moment_[0], &moment_[1]}, {&half_});
-            pass(line_, {&lines_[0], &lines_[1]}, {&moment_[0], &moment_[1]});
-            pass(colour_, {&found_}, {&work_[i], &lines_[0], &lines_[1], &tint_});
-            pass(missing_, {&lost_}, {&found_, &tint_});
-            pass(again_, {&work_[1 - i]}, {&work_[i], &found_, &lost_});
+    for (const bool colour : {true, false}) {
+        Layer to;
+        to.width = colour ? plan_.toWidth / 2 : plan_.toWidth;
+        to.height = colour ? plan_.toHeight / 2 : plan_.toHeight;
+        to.target = colour ? chroma : luma;
+        const Layer& from = colour ? lowered_ : planes_[0];
+        settings_.size[0] = (float)from.width;
+        settings_.size[1] = (float)from.height;
+        settings_.made[0] = (float)to.width;
+        settings_.made[1] = (float)to.height;
+        auto set = [&](int band) {
+            settings_.band = band;
+            context_->UpdateSubresource(buffer_.Get(), 0, nullptr, &settings_, 0, 0);
+        };
+        set(0);
+        if (colour) {
+            pass(stored_, {&colours_}, {&planes_[1], &planes_[2]});
+            pass(lower_, {&lowered_}, {&colours_});
         }
-        const float nothing[4] = {};
-        context_->ClearRenderTargetView(sum_.target.Get(), nothing);
-        for (int band = 0; band < 3; band++) {
-            const Layer& next = now_[band & 1];
-            set(1 << band, 0, band);
-            pass(soft_, {&spread_}, {ready});
-            set(0, 1 << band, band);
-            pass(band_, {&next, &part_}, {&spread_, ready});
-            pass(power_, {&strength_}, {&part_});
-            pass(gain_, {&sum_}, {&strength_, &part_}, true);
-            ready = &next;
+        const bool crisp = plan_.crisp && !colour;
+        if (crisp) {
+            const float nothing[4] = {};
+            context_->ClearRenderTargetView(added_.target.Get(), nothing);
+            for (int band = 0; band < 3; band++) {
+                set(band);
+                pass(band_, {&left_[band % 2], &taken_}, {band ? &left_[1 - band % 2] : &from});
+                pass(power_, {&strength_}, {&taken_});
+                pass(more_, {&added_}, {&strength_, &taken_}, true);
+            }
         }
-        pass(same_, {&sum_}, {ready}, true);
-        ready = &sum_;
+        pass(wide_, {&rows_[colour]}, {&from, crisp ? &added_ : nullptr});
+        pass(tall_, {&to}, {&rows_[colour]});
     }
-    size(w, h, W, H);
-    pass(wide_, {&wideLuma_}, {ready});
-    pass(lower_, {&lowered_}, {ready});
-    Layer to;
-    to.width = W;
-    to.height = H;
-    to.target = luma;
-    pass(tallLuma_, {&to}, {&wideLuma_});
-    size(w, h, W / 2, H / 2);
-    pass(wide_, {&wideColour_}, {&lowered_});
-    to.width = W / 2;
-    to.height = H / 2;
-    to.target = chroma;
-    pass(tallColour_, {&to}, {&wideColour_});
     ID3D11RenderTargetView* none = nullptr;
     context_->OMSetRenderTargets(1, &none, nullptr);
 }
@@ -403,7 +344,7 @@ static bool readPicture(HANDLE from, Bytes& to) {
 }
 
 // --cut <film> <first>-<end>,...                                       the pictures of these parts
-// --enlarge <w>x<h> <w>x<h> <rate>/<frame> <megabits> [plain] [premiere]   4:2:0 pictures come in, HEVC goes out
+// --enlarge <w>x<h> <w>x<h> <rate>/<frame> <megabits> [crisp] [premiere] [cbr|vbr]   4:2:0 pictures come in, HEVC goes out
 int saveFilm(const std::vector<std::wstring>& words) {
     if (words.size() < 2 || (words[1] != L"--cut" && words[1] != L"--enlarge")) return -1;
     const HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -428,7 +369,7 @@ int saveFilm(const std::vector<std::wstring>& words) {
             swscanf_s(words[4].c_str(), L"%u/%u", &rate, &frame) != 2 || !frame) throw Failure{E_INVALIDARG, "words"};
         RateMode mode = RateMode::Average;
         for (size_t i = 6; i < words.size(); i++) {
-            if (words[i] == L"plain") plan.improve = false;
+            if (words[i] == L"crisp") plan.crisp = true;
             if (words[i] == L"premiere") plan.premiere = true;
             if (words[i] == L"cbr") mode = RateMode::Constant;
             if (words[i] == L"vbr") mode = RateMode::Variable;

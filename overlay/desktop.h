@@ -15,10 +15,6 @@ std::wstring deviceOf(HMONITOR monitor);
 HMONITOR monitorOf(const std::wstring& device);    // null if it is gone
 std::wstring modelOf(const std::wstring& device);  // what it calls itself, such as LG ULTRAGEAR
 
-// Raises this process on the graphics card so that recording stays even in a game that uses
-// all of it. Windows allows it only to administrators; without the right nothing changes.
-void raiseGpuPriority();
-
 // The image of one monitor through desktop duplication. Nothing is put into any other process.
 class Desktop {
 public:
@@ -41,8 +37,11 @@ public:
         bool image = false;    // a new picture
         bool pointer = false;  // nothing but the pointer has changed
         Ticks time = 0;        // when Windows showed it
+        int left = 0;          // so many others came since the last one, and Windows left them out
         bool lost = false;     // duplication ended and has to be opened again
     };
+    // Windows hands out the next picture only when the device has finished everything that it was given to do before
+    // release(), so nothing big may be done with it. Pictures that come in the meantime are left out.
     // Waits for news and holds on to it until release(). accept() takes notice of it. From then on image() is the whole
     // picture on the monitor, also after news of the pointer alone. Windows changes nothing on it as long as it is held.
     Arrival wait(DWORD ms);

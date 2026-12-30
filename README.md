@@ -111,7 +111,7 @@ The symbol with the scissors opens the editor. In there the scissors cut the vid
 | Quality | Output |
 | --- | --- |
 | Original | Frame rate and resolution of the video, with padding for odd dimensions |
-| 8K (YouTube) | Enlarged to 8K with a filter that prepares the picture for YouTube's own compression. YouTube gives videos in 8K far more bits, so more detail is left. Needs an NVIDIA graphics card |
+| 8K (YouTube) | Enlarged to 8K and a little crisper, with what YouTube's compression is going to take away added beforehand. YouTube uses its better encoder for videos that come in 8K, so more detail is left, in its 1440p version, too. The file gets 240 Mbit/s. Needs an NVIDIA graphics card |
 | 1080p 60 FPS | 1920 × 1080, with padding to preserve the aspect ratio |
 | 10 MB (Discord) | MP4 under 10 MB, with audio when available. Very long clips may need a shorter selection |
 

@@ -97,7 +97,7 @@ sealed class Export {
  public static double Expected(Order o){
   if(o.Quality==Quality.Discord)return Budget(o,0)/1000.0;
   if(o.Mode!=RateMode.Auto)return o.Megabits;
-  return o.Quality==Quality.Large?160:o.Quality==Quality.Small?5:Direct(o)?o.Film.Megabits:Enough(o);
+  return o.Quality==Quality.Large?240:o.Quality==Quality.Small?5:Direct(o)?o.Film.Megabits:Enough(o);
  }
  // Clips of the overlay can be cut anywhere without encoding them again.
  static bool Direct(Order o){return o.Quality==Quality.Original&&o.Mode==RateMode.Auto&&o.Film.Straight&&o.Film.Even&&Same(o)&&Tools.Nvidia;}
@@ -228,8 +228,14 @@ sealed class Export {
  static string Whole(Order o,string file){
   return head+"-i "+Name(o.Film)+" -map 0:v:0 -map 0:a:"+(o.Voice||!o.Film.Voice?0:1)+"? -c copy -movflags +faststart -n \""+file+"\"";
  }
- // YouTube gives a film in 8K more bits, so more of it is left. The overlay makes the picture ready for that and enlarges it.
- public static string[][] Large(Order o,string file){
+ // YouTube makes smaller versions of every film. If it came in 8K, they are all made by the better one of its encoders, that
+ // in 1440p, too, which most people see. And what gets lost there can be told beforehand: encoders of the card that are as
+ // coarse lose nearly the same. The film goes through three of them, and half of what they lose on average is added to it.
+ // One would not do, because each also makes faults of its own, and in the mean those are small. A second round with three
+ // more made nothing better on YouTube. The overlay makes the result a little crisper and enlarges it.
+ internal static readonly string[] coarse={"26 -bf 0","27 -bf 2","28 -bf 4"};
+ static bool few;                                  // the card does not take so many encoders at a time
+ static string[][] Large(Order o,string file,bool ahead){
   var f=o.Film;var pace=Of(o);
   bool tall=f.Height>f.Width;
   double by=Math.Min((tall?4320.0:7680)/f.Width,(tall?7680.0:4320)/f.Height);
@@ -237,15 +243,25 @@ sealed class Export {
   Func<double,int> even=v=>Math.Max(2,(int)Math.Round(v/2)*2);
   int thirdW=even(f.Width*by/3),thirdH=even(f.Height*by/3),toW=3*thirdW,toH=3*thirdH,w=thirdW,h=thirdH;
   if(f.Width>thirdW){w=Math.Min(toW,even(f.Width));h=Math.Min(toH,even(f.Height));}
-  bool same=w==f.Width&&h==f.Height,enough=w>1.5*thirdW;
+  bool same=w==f.Width&&h==f.Height;
   var inputs=new StringBuilder();var graph=new StringBuilder();
   Pictures(o,inputs,graph);
   // Nothing happens here to a film that has this size and these colours.
-  graph.Append(",scale="+w+":"+h+":out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd,format=yuv420p[pictures]");
+  graph.Append(",scale="+w+":"+h+":out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd,format=yuv420p");
+  string loop="";bool small=w<=1.5*thirdW;           // nobody has looked yet at what is best for larger ones
+  if(ahead&&small){
+   const double share=.5;int n=coarse.Length;
+   Func<Func<int,string>,string> each=words=>String.Concat(Enumerable.Range(0,n).Select(words));
+   // The pictures go to the card only once for all encoders. That and decoders with one thread halve the memory.
+   graph.Append(",split[film][up];[up]hwupload_cuda,split="+n+each(i=>"[to"+i+"]"));
+   // The film, and that share of the difference between it and the mean of what the encoders made of it.
+   loop=each(i=>"-map \"[to"+i+"]\" -c:v h264_nvenc -preset p1 -rc constqp -g 300 -qp "+coarse[i]+" -f null - ")+each(i=>"-threads 1 -dec "+i+":0 ")+
+    "-filter_complex \"[film]"+each(i=>"[dec:"+i+"]")+"mix="+(n+1)+":scale=1:weights='"+(1+share).ToString(plain)+each(i=>" "+(-share/n).ToString(plain))+"'[pictures]\" ";
+  }else graph.Append("[pictures]");
   string control=o.Mode==RateMode.Constant?" cbr":o.Mode==RateMode.Variable?" vbr":"";
   return new[]{
-   new[]{Tools.Ffmpeg,Tools.Quiet+inputs+Graph(graph)+"-map \"[pictures]\" -f rawvideo -pix_fmt yuv420p pipe:1"},
-   new[]{Tools.Overlay,"--enlarge "+w+"x"+h+" "+toW+"x"+toH+" "+pace+" "+(int)Math.Round(Expected(o))+(enough?" plain":"")+(f.Premiere&&same?" premiere":"")+control},
+   new[]{Tools.Ffmpeg,Tools.Quiet+inputs+Graph(graph)+loop+"-map \"[pictures]\" -f rawvideo -pix_fmt yuv420p pipe:1"},
+   new[]{Tools.Overlay,"--enlarge "+w+"x"+h+" "+toW+"x"+toH+" "+pace+" "+(int)Math.Round(Expected(o))+(small?" crisp":"")+(f.Premiere&&same?" premiere":"")+control},
    new[]{Tools.Ffmpeg,Join(o,file,1)}};
  }
  public static string[][] Cut(Order o,string file){
@@ -313,7 +329,7 @@ sealed class Export {
     File.Delete(tmp);
     again=order.ByCard;
     try{
-     if(order.Quality==Quality.Large)Need(Large(order,tmp));else Anew(tmp);
+     if(order.Quality==Quality.Large)Larger(tmp);else Anew(tmp);
      if(!again||Film.Read(tmp).Count>=Result-2)again=false;
     }catch(Hopeless){throw;}
     catch(IOException){if(!again)throw;}
@@ -337,6 +353,15 @@ sealed class Export {
  void Need(params string[][] chain){
   int code;string words=Run(Result,out code,chain);
   if(words!=null)throw new IOException(words.Length==0?"The video could not be encoded.":words.Substring(0,Math.Min(400,words.Length)));
+ }
+ void Larger(string tmp){
+  if(!few)try{Need(Large(order,tmp,true));return;}
+  catch(IOException){
+   if(Volatile.Read(ref finished)>0)throw;
+   File.Delete(tmp);                               // it did not even begin
+  }
+  Need(Large(order,tmp,false));
+  few=true;
  }
  void Anew(string tmp){
   bool gpu=!gpuFailed[order.Codec];

@@ -183,11 +183,14 @@ static void colors() {
     const uint32_t palette[] = {0xFF000000, 0xFFFFFFFF, 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFF808080, 0xFFE0A070, 0xFF205090};
     const int w = 1280, h = 720;
     auto view = bench.image(w, h, [&](int x, int y) { return palette[x / 320 + (y / 360) * 4]; });
-    for (int c = 0; c < 3; c++) {
+    for (int way = 0; way < 6; way++) {
+        const int c = way % 3;
+        const bool apart = way > 2;  // as recordings do it
         std::vector<VideoPacket> packets;
         VideoFormat format;
         {
             VideoEncoder::Config config{(Codec)c, w, h, 60'000, 1'000, 20'000'000, 4};
+            config.apart = apart;
             VideoEncoder encoder(bench.device.Get(), config, [&](EncodedFrame&& f) { packets.push_back({std::move(f.data), f.index, f.key, f.index * kSecond / 60}); });
             format = encoder.format();
             Converter converter(bench.device.Get(), w, h);
@@ -198,7 +201,7 @@ static void colors() {
         Replay replay(format, {}, kSecond / 60, 60);
         replay.resume(0);
         for (auto& p : packets) replay.video(p);
-        std::wstring path = scratch + textf(L"\\colors%d.mp4", c);
+        std::wstring path = scratch + textf(apart ? L"\\colors-apart%d.mp4" : L"\\colors%d.mp4", c);
         DeleteFileW(path.c_str());
         writeClip(path, replay.collect(kSecond * 100), nullptr, nullptr);
         std::string rgb = tool(L"ffmpeg.exe", L"-v error -i \"" + path + L"\" -frames:v 1 -vf scale=in_color_matrix=bt709:in_range=tv:out_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24 -f rawvideo -");
@@ -209,7 +212,7 @@ static void colors() {
                 for (int k = 0; k < 3; k++) worst = std::max(worst, std::abs(int((uint8_t)rgb[at + k]) - int(palette[i] >> (16 - 8 * k) & 255)));
             }
         else worst = 999;
-        expect(worst <= 4, "%s: largest colour error %d of 255", kCodecs[c], worst);
+        expect(worst <= 4, "%s%s: largest colour error %d of 255", kCodecs[c], apart ? ", the encoder on its own device" : "", worst);
     }
 }
 
@@ -1188,6 +1191,96 @@ static void rate(int c, int megabits, int fps) {
     }
 }
 
+// An encoder on a device of its own gets pictures that another one has drawn, and does not know by itself when they are finished.
+// The other way round nobody who draws may have to wait for the encoder: Windows hands out no new picture of the monitor meanwhile.
+static void apart(int c) {
+    printf("the encoder on its own device, %s\n", kCodecs[c]);
+    constexpr int kFrames = 480, kField = 200;
+    Bench bench;
+    Scene scene(bench);
+    ComPtr<ID3D11DeviceContext4> context;
+    ComPtr<ID3D11Device5> device;
+    ComPtr<ID3D11Fence> fence;
+    check(bench.context.As(&context), "context");
+    check(bench.device.As(&device), "device");
+    check(device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "fence");
+    Handle done(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    double wait[2] = {};
+    std::vector<VideoPacket> packets;
+    std::atomic<int> come = 0;
+    VideoFormat format;
+    uint64_t marks = 0;
+    for (bool own : {false, true}) {
+        packets.clear();
+        come = 0;
+        VideoEncoder::Config config{(Codec)c, scene.w, scene.h, 120'000, 1'000, 60'000'000, 4};
+        config.apart = own;
+        VideoEncoder encoder(bench.device.Get(), config, [&](EncodedFrame&& f) {
+            packets.push_back({std::move(f.data), f.index, f.key, f.index * kSecond / 120});
+            come++;
+        });
+        expect(encoder.apart() == own, own ? "it has one" : "it shares the one of whoever draws");
+        format = encoder.format();
+        Converter converter(bench.device.Get(), scene.w, scene.h);
+        converter.setSource({scene.w, scene.h});
+        // Every picture carries its number in twelve fields.
+        auto number = [&](int i) {
+            std::vector<D3D11_RECT> fields[2];
+            for (int b = 0; b < 12; b++) fields[i >> b & 1].push_back({b * kField, 0, (b + 1) * kField, kField});
+            for (int k = 0; k < 2; k++) {
+                const float value = float(k), color[4] = {value, value, value, 1};
+                if (!fields[k].empty()) context->ClearView(scene.target.Get(), color, fields[k].data(), (UINT)fields[k].size());
+            }
+        };
+        int sent = 0;
+        // First an encoder with nothing else to do, that could begin before the picture is drawn, and then one that is behind.
+        for (; own && sent < kFrames; sent++) {
+            const bool calm = sent < kFrames / 2;
+            while (calm && come < sent && !encoder.failed()) SwitchToThread();
+            for (int n = 0; n <= (calm ? 12 : sent % 5); n++) scene.draw(sent / 120.0 + n);
+            number(sent);
+            feed(encoder, converter, scene.view.Get(), sent);
+        }
+        // The encoder has several pictures to do, and the next one is drawn. How long is the device of whoever draws busy with that?
+        for (int round = 0; round < 12; round++) {
+            scene.draw(round);
+            number(sent);
+            auto last = feed(encoder, converter, scene.view.Get(), sent++);
+            for (int n = 0; n < 7; n++) submit(encoder, last, sent++);
+            auto next = encoder.input();
+            if (!next) break;
+            converter.toNv12(scene.view.Get(), nullptr, next->luma.Get(), next->chroma.Get());
+            encoder.complete(next);
+            const Ticks begin = now();
+            context->Signal(fence.Get(), ++marks);
+            context->Flush();
+            check(fence->SetEventOnCompletion(marks, done.get()), "event");
+            WaitForSingleObject(done.get(), 1000);
+            wait[own] += double(now() - begin) / kMs / 12;
+            submit(encoder, next, sent++);
+            Sleep(60);
+        }
+        encoder.drain();
+        if (own) expect(packets.size() == (size_t)sent, "%zu of %d pictures came out", packets.size(), sent);
+    }
+    expect(wait[1] < 5, "with eight pictures waiting for the encoder whoever draws is done after %.1f ms, on the same device after %.1f ms", wait[1], wait[0]);
+    Replay replay(format, {}, kSecond / 120, 60);
+    replay.resume(0);
+    for (auto& p : packets) replay.video(p);
+    const std::wstring path = scratch + textf(L"\\apart%d.mp4", c);
+    DeleteFileW(path.c_str());
+    writeClip(path, replay.collect(kSecond * 100), nullptr, nullptr);
+    const std::string fields = tool(L"ffmpeg.exe", L"-v error -i \"" + path + textf(L"\" -vf crop=%d:%d:0:0,scale=12:1:flags=area,format=gray -f rawvideo -", 12 * kField, kField));
+    int wrong = 0, first = -1;
+    for (int i = 0; i < kFrames && fields.size() >= size_t(kFrames) * 12; i++) {
+        int n = 0;
+        for (int b = 0; b < 12; b++) n |= ((uint8_t)fields[size_t(i) * 12 + b] > 127) << b;
+        if (n != i && !wrong++) first = i;
+    }
+    expect(fields.size() >= size_t(kFrames) * 12 && !wrong, "every one of %d pictures is the one that was drawn: %d are not, the first is %d", kFrames, wrong, first);
+    DeleteFileW(path.c_str());
+}
+
 // The other two ways to spend the bits: fast scenes between calm ones.
 static void modes(int c, int megabits) {
     printf("%s, %d Mbit/s, the average and what calm scenes save\n", kCodecs[c], megabits);
@@ -1255,6 +1348,9 @@ static void burden(int milliseconds, int n, int draws) {
                         "float4 vs(uint i : SV_VertexID) : SV_Position { return float4(i == 2 ? 3 : -1, i == 1 ? 3 : -1, 0, 1); }"
                         "float4 ps(float4 p : SV_Position) : SV_Target { float v = p.x * 0.001; for (uint i = 0; i < steps; i++) v = sin(v * 1.7 + p.y * 0.001) + cos(v); return v; }";
     Bench bench;
+    // Windows puts the program in front on level 15 of the card. Without a window this has to be asked for.
+    ComPtr<IDXGIDevice> place;
+    if (SUCCEEDED(bench.device.As(&place)) && FAILED(place->SetGPUThreadPriority(0x40000000 | 15))) puts("  the load is not on the level of a game in front");
     ComPtr<ID3DBlob> vs, ps;
     check(compile(code, sizeof code - 1, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, nullptr), "shader");
     check(compile(code, sizeof code - 1, nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, nullptr), "shader");
@@ -1382,8 +1478,8 @@ static void smooth(int seconds, int rounds) {
         Sleep(seconds * 1000);
         const auto b = session.statistics();
         const double span = double(now() - from) / kSecond;
-        printf("  %s: %.1f taken from the monitor a second, %.1f of %.1f in the recording are new\n", i % 2 ? "as on the desktop" : "as beside a game ", (b.images - a.images) / span,
-               (b.frames - a.frames - b.repeated + a.repeated) / span, (b.frames - a.frames) / span);
+        printf("  %s: %.1f taken from the monitor a second, %.1f of %.1f in the recording are new, Windows left out %lld\n", i % 2 ? "as on the desktop" : "as beside a game ",
+               (b.images - a.images) / span, (b.frames - a.frames - b.repeated + a.repeated) / span, (b.frames - a.frames) / span, b.left - a.left);
     }
 }
 
@@ -3740,47 +3836,114 @@ static void cutTry(const std::wstring& path, size_t first, size_t end) {
     printf("  %s in %.0f ms, %lld pictures\n", done ? "cut" : "not possible", (now() - begin) / 1e4, pipe.pictures());
 }
 
-// Raw pictures through the filter for YouTube, for a comparison with something else. Tells how long the card needs, too.
-static void enlargeFilm(const std::wstring& from, const std::wstring& to, Enlarger::Plan plan) {
+// Raw pictures, 4:2:0 in three planes, go in, and the large ones in P010 come out: the encoder's NV12 would hide the small things.
+struct ForYouTube {
     Bench bench;
-    Enlarger enlarger(bench.device.Get(), plan);
-    const UINT W = plan.toWidth, H = plan.toHeight;
-    D3D11_TEXTURE2D_DESC desc{W, H, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+    Enlarger enlarger;
+    UINT W, H;
     ComPtr<ID3D11Texture2D> picture, copy;
     ComPtr<ID3D11RenderTargetView> luma, chroma;
-    check(bench.device->CreateTexture2D(&desc, nullptr, &picture), "NV12 texture");
-    D3D11_RENDER_TARGET_VIEW_DESC target{DXGI_FORMAT_R8_UNORM, D3D11_RTV_DIMENSION_TEXTURE2D};
-    check(bench.device->CreateRenderTargetView(picture.Get(), &target, &luma), "luma view");
-    target.Format = DXGI_FORMAT_R8G8_UNORM;
-    check(bench.device->CreateRenderTargetView(picture.Get(), &target, &chroma), "chroma view");
-    desc.Usage = D3D11_USAGE_STAGING;
-    desc.BindFlags = 0;
-    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    check(bench.device->CreateTexture2D(&desc, nullptr, &copy), "copy");
+    explicit ForYouTube(const Enlarger::Plan& plan) : enlarger(bench.device.Get(), plan), W(plan.toWidth), H(plan.toHeight) {
+        D3D11_TEXTURE2D_DESC desc{W, H, 1, 1, DXGI_FORMAT_P010, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+        check(bench.device->CreateTexture2D(&desc, nullptr, &picture), "P010 texture");
+        D3D11_RENDER_TARGET_VIEW_DESC target{DXGI_FORMAT_R16_UNORM, D3D11_RTV_DIMENSION_TEXTURE2D};
+        check(bench.device->CreateRenderTargetView(picture.Get(), &target, &luma), "luma view");
+        target.Format = DXGI_FORMAT_R16G16_UNORM;
+        check(bench.device->CreateRenderTargetView(picture.Get(), &target, &chroma), "chroma view");
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        check(bench.device->CreateTexture2D(&desc, nullptr, &copy), "copy");
+    }
+    void draw(const Bytes& from) { enlarger.draw(from.data(), luma.Get(), chroma.Get()); }
+    Bytes made(const Bytes& from) {
+        draw(from);
+        bench.context->CopyResource(copy.Get(), picture.Get());
+        D3D11_MAPPED_SUBRESOURCE map;
+        check(bench.context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &map), "copy");
+        Bytes to;
+        for (UINT y = 0; y < H * 3 / 2; y++) to.insert(to.end(), (const uint8_t*)map.pData + size_t(y) * map.RowPitch, (const uint8_t*)map.pData + size_t(y) * map.RowPitch + 2 * W);
+        bench.context->Unmap(copy.Get(), 0);
+        return to;
+    }
+};
+
+// The site makes a third of the size out of it with Keys' cubic curve, drawn out over twelve points.
+static void forYouTube() {
+    puts("films made ready for YouTube");
+    const int w = 320, h = 180;
+    uint32_t dice = 7;
+    auto random = [&](int span) { return int((dice = dice * 1664525 + 1013904223) >> 16) % span; };
+    // How it looks when it has been there. The colours are looked at in one row, because the filter moves them down a little.
+    auto after = [&](const Bytes& large, bool colour) {
+        const int step = colour ? 2 : 1, cw = w / step, ch = h / step;
+        const uint16_t* from = (const uint16_t*)large.data() + (colour ? size_t(9) * w * h : 0);
+        double weights[11], all = 0;
+        for (int d = -5; d <= 5; d++) {
+            const double x = std::abs(d) / 3.0;
+            all += weights[d + 5] = x < 1 ? 1.5 * x * x * x - 2.5 * x * x + 1 : -0.5 * x * x * x + 2.5 * x * x - 4 * x + 2;
+        }
+        std::vector<double> seen(size_t(cw) * ch);
+        for (int y = 2; y < ch - 2; y++) for (int x = 2; x < cw - 2; x++) for (int j = -5; j <= 5; j++) for (int i = -5; i <= 5; i++)
+            seen[size_t(y) * cw + x] += weights[j + 5] * weights[i + 5] / (all * all) * from[size_t(3 * y + 1 + j) * 3 * w + size_t(3 * x + 1 + i) * step] / 257;
+        return seen;
+    };
+    Bytes noise(size_t(w) * h * 3 / 2);
+    for (int i = 0; i < w * h; i++) noise[i] = uint8_t(88 + random(80));  // nothing is harder than that
+    for (int x = 0; x < w / 2; x++) for (int y = 0, u = 88 + random(80), v = 88 + random(80); y < h / 2; y++) noise[size_t(w) * h + size_t(y) * w / 2 + x] = uint8_t(u), noise[size_t(w) * h * 5 / 4 + size_t(y) * w / 2 + x] = uint8_t(v);
+    ForYouTube same({w, h, 3 * w, 3 * h}), crisper({w, h, 3 * w, 3 * h, false, true});
+    const Bytes large = same.made(noise);
+    const auto light = after(large, false), tint = after(large, true);
+    double worst = 0, sum = 0, colour = 0;
+    int n = 0;
+    for (int y = 4; y < h - 4; y++) for (int x = 4; x < w - 4; x++, n++) {
+        const double off = std::fabs(light[size_t(y) * w + x] - noise[size_t(y) * w + x]);
+        worst = std::max(worst, off), sum += off;
+    }
+    for (int x = 4; x < w / 2 - 4; x++) colour = std::max(colour, std::fabs(tint[size_t(h / 4) * w / 2 + x] - noise[size_t(w) * h + size_t(h / 4) * w / 2 + x]));
+    expect(worst < 2.5 && sum / n < 0.5 && colour < 2.5, "what the site makes of the large picture is the small one again: off by %.2f of 255 on average and %.1f at most, the colour by %.1f", sum / n, worst, colour);
+    // Faint texture on the left, strong texture on the right, nothing between. Its grains are two points wide.
+    Bytes texture(noise.size(), 128);
+    for (int y = 0; y < h; y += 2) for (int x = 0; x < w / 3; x += 2) for (int i = 0, faint = 127 + random(3), strong = 88 + random(80); i < 4; i++) {
+        texture[size_t(y + i / 2) * w + x + i % 2] = uint8_t(faint);
+        texture[size_t(y + i / 2) * w + w - 1 - x - i % 2] = uint8_t(strong);
+    }
+    const auto arrives = after(crisper.made(texture), false);
+    auto strength = [&](auto& of, int from) {
+        double s = 0, q = 0;
+        for (int y = 20; y < h - 20; y++) for (int x = from; x < from + 60; x++) {
+            const double v = of[size_t(y) * w + x];
+            s += v, q += v * v;
+        }
+        const double c = (h - 40) * 60.0;
+        return std::sqrt(std::max(q / c - s / c * s / c, 0.0));
+    };
+    const double faint = strength(arrives, 20) / strength(texture, 20), strong = strength(arrives, w - 80) / strength(texture, w - 80), none = strength(arrives, w / 2 - 30);
+    expect(faint > 1.06 && faint < 1.12 && strong > 1.04 && strong < 1.08 && none < 0.05, "or a crisper one: faint texture gets %.2f times as strong, strong texture %.2f times, and where there is none, nothing appears", faint, strong);
+}
+
+// Raw pictures through the filter for YouTube, for a comparison with something else. Tells how long the card needs, too.
+static void enlargeFilm(const std::wstring& from, const std::wstring& to, Enlarger::Plan plan) {
+    ForYouTube filter(plan);
     FILE *in = _wfsopen(from.c_str(), L"rb", _SH_DENYNO), *out = _wfsopen(to.c_str(), L"wb", _SH_DENYNO);
     if (!in || !out) throw Failure{E_INVALIDARG, "files"};
     Bytes data(size_t(plan.width) * plan.height * 3 / 2);
     int n = 0;
-    while (fread(data.data(), 1, data.size(), in) == data.size()) {
-        enlarger.draw(data.data(), luma.Get(), chroma.Get());
-        bench.context->CopyResource(copy.Get(), picture.Get());
-        D3D11_MAPPED_SUBRESOURCE map;
-        check(bench.context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &map), "copy");
-        for (UINT y = 0; y < H * 3 / 2; y++) fwrite((const uint8_t*)map.pData + size_t(y) * map.RowPitch, 1, W, out);
-        bench.context->Unmap(copy.Get(), 0);
-        n++;
+    for (; fread(data.data(), 1, data.size(), in) == data.size(); n++) {
+        const Bytes large = filter.made(data);
+        fwrite(large.data(), 1, large.size(), out);
     }
     fclose(in);
     fclose(out);
     // The time that the card takes for one, measured over many.
     const D3D11_QUERY_DESC question{D3D11_QUERY_EVENT, 0};
     ComPtr<ID3D11Query> query;
-    bench.device->CreateQuery(&question, &query);
+    filter.bench.device->CreateQuery(&question, &query);
     const Ticks begin = now();
-    for (int i = 0; i < 100; i++) enlarger.draw(data.data(), luma.Get(), chroma.Get());
-    bench.context->End(query.Get());
+    for (int i = 0; i < 100; i++) filter.draw(data);
+    filter.bench.context->End(query.Get());
     BOOL over = FALSE;
-    while (bench.context->GetData(query.Get(), &over, sizeof over, 0) == S_FALSE) std::this_thread::yield();
+    while (filter.bench.context->GetData(query.Get(), &over, sizeof over, 0) == S_FALSE) std::this_thread::yield();
     printf("  %d pictures, %.2f ms each\n", n, (now() - begin) / 1e4 / 100);
 }
 
@@ -5966,6 +6129,7 @@ int wmain(int argc, wchar_t** argv) {
         if (what == L"colors") colors();
         else if (what == L"sharp") sharpColors();
         else if (what == L"enlarge") enlarging();
+        else if (what == L"youtube") forYouTube();
         else if (what == L"convert") conversionCost(number(2, 1440));
         else if (what == L"film" && argc > 2) filmBoth(argv[2], number(3, 1280), number(4, 720), number(5, 120), number(6, 1), number(7, 25));
         else if (what == L"sync") sync(number(2, 0));
@@ -5977,6 +6141,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (what == L"memory") memory();
         else if (what == L"speed") speed(number(2, 1440), number(3, 4), number(4, 6));
         else if (what == L"burden") burden(number(2, 8000), number(3, 1000), number(4, 1));
+        else if (what == L"apart") apart(number(2, 1));
         else if (what == L"rate") rate(number(2, 0), number(3, 80), number(4, 120));
         else if (what == L"modes") modes(number(2, 0), number(3, 60));
         else if (what == L"quality") quality(number(2, 0), number(3, 60), number(4, 120), number(5, 4), number(6, 0));
@@ -6009,7 +6174,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (what == L"cut") cutting(number(2, 0));
         else if (what == L"cut-try" && argc > 4) cutTry(argv[2], _wtoi(argv[3]), _wtoi(argv[4]));
         else if (what == L"film-make" && argc > 4) numberedClip(argv[2], _wtoi(argv[3]), _wtoi(argv[4]));  // for the checks of the player
-        else if (what == L"film-enlarge" && argc > 5) enlargeFilm(argv[2], argv[3], {number(4, 2560), number(5, 1440), number(6, 7680), number(7, 4320), number(8, 1) > 0, number(8, 1) > 1});
+        else if (what == L"film-enlarge" && argc > 5) enlargeFilm(argv[2], argv[3], {number(4, 2560), number(5, 1440), number(6, 7680), number(7, 4320), number(8, 0) > 0, number(9, 0) > 0});
         else if (what == L"clip-reader") clipReader();
         else if (what == L"clip-pictures") clipPictures(number(2, 0));
         else if (what == L"clip-exact") clipExact();

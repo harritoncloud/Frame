@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include "card.h"
 
 namespace {
 
@@ -98,32 +99,13 @@ std::wstring modelOf(const std::wstring& device) {
     return {};
 }
 
-void raiseGpuPriority() {
-    static bool done = false;
-    if (done) return;
-    done = true;
-    // High is enough here. The next step up can freeze some drivers under hardware scheduling.
-    constexpr int kHigh = 4;  // D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH
-    auto set = (LONG(APIENTRY*)(HANDLE, int))GetProcAddress(GetModuleHandleW(L"gdi32.dll"), "D3DKMTSetProcessSchedulingPriorityClass");
-    LONG status = set ? set(GetCurrentProcess(), kHigh) : -1;
-    logLine("graphics priority: %s", status ? "normal (no administrator rights)" : "high");
-}
-
 Desktop::Desktop(HMONITOR monitor) : monitor_(monitor) {
     locate();
     if (!output_) throw Failure{DXGI_ERROR_NOT_FOUND, "the monitor is not connected"};
     DXGI_ADAPTER_DESC1 desc;
     adapter_->GetDesc1(&desc);
     nvidia_ = desc.VendorId == 0x10DE && !foreign;
-    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-    // The driver would start a dozen threads to share the work. There is so little of it here that they only cost time.
-    check(D3D11CreateDevice(adapter_.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, &level, 1, D3D11_SDK_VERSION, &device_, nullptr, &context_),
-          "graphics device");
-    ComPtr<ID3D11Multithread> safe;
-    if (SUCCEEDED(context_.As(&safe))) safe->SetMultithreadProtected(TRUE);
-    raiseGpuPriority();
-    ComPtr<IDXGIDevice> priority;
-    if (SUCCEEDED(device_.As(&priority))) priority->SetGPUThreadPriority(7);
+    device_ = makeDevice(adapter_.Get(), context_);
 }
 
 void Desktop::locate() {
@@ -215,6 +197,7 @@ Desktop::Arrival Desktop::wait(DWORD ms) {
     // follows some ten milliseconds later, even if nothing has changed on it.
     result.image = news_.LastPresentTime.QuadPart != 0;
     result.pointer = !result.image;
+    result.left = result.image ? std::max(0, (int)news_.AccumulatedFrames - 1) : 0;
     result.time = result.image ? fromQpc(news_.LastPresentTime.QuadPart) : now();
     return result;
 }

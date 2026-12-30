@@ -272,7 +272,28 @@ static partial class Tests {
    Make("full.mp4",90,"30","libaom-av1 -cpu-used 8 -row-mt 1 -pix_fmt yuv444p");
    Save(At("full.mp4"),Quality.Original,1,"5-50 60-90","AV1 that the card cannot read");
   }
-  if(part==3){Save(even,Quality.Large,1,"100-160 901-960","8K for YouTube");Late();}
+  if(part==3){
+   Save(even,Quality.Large,1,"100-160 901-960","8K for YouTube");Late();
+   double stronger=Detail();
+   string last=Export.coarse[2];Export.coarse[2]="28 -bf 99";  // as if the card did not take so many encoders
+   Save(even,Quality.Large,1,"100-160","8K without them");
+   stronger/=Detail();
+   Expect(stronger>1.05&&stronger<1.2,"they add what YouTube is going to lose",stronger.ToString("0.000")+" times the detail");
+   Export.coarse[2]=last;
+  }
+ }
+ // How much stronger the detail is in 8K, once YouTube has made the picture smaller again.
+ static double Detail(){
+  if(!File.Exists(At("fine.mp4")))Ask("-f lavfi -i mandelbrot=s=2560x1440:r=60:end_scale=.1 -frames:v 20 -vf format=yuv420p -c:v libx264 -preset veryfast -qp 4 -bf 0 fine.mp4");
+  var film=Film.Read(At("fine.mp4"));
+  var o=new Order{Film=film,Quality=Quality.Large,Codec=1,Target=At("large.mp4"),Parts=new[]{new Part(0,film.Count)}};
+  File.Delete(o.Target);new Export(o).Make();
+  var sums=new[]{"fine.mp4","large.mp4"}.Select(name=>{
+   var raw=Ask("-i "+name+" -vf scale=2560:1440:flags=bicubic+accurate_rnd:param0=0:param1=.5 -f rawvideo -pix_fmt gray pipe:1");double sum=0;
+   for(int i=1;i<raw.Length;i++)sum+=Math.Abs(raw[i]-raw[i-1]);
+   return sum;
+  }).ToArray();
+  return sums[1]/sums[0];
  }
  // On a busy computer the program that takes the pictures in 8K can fall behind, also when only the last ones are missing.
  static void Late(){

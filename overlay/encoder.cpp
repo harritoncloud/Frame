@@ -1,4 +1,5 @@
 #include "encoder.h"
+#include "card.h"
 
 namespace {
 
@@ -75,8 +76,38 @@ void VideoEncoder::call(NVENCSTATUS status, const char* what) {
 }
 
 VideoEncoder::VideoEncoder(ID3D11Device* device, const Config& config, std::function<void(EncodedFrame&&)> sink)
-    : device_(device), sink_(std::move(sink)), store_(std::make_unique<Store>(std::clamp(config.bitrate / 16, 1u << 20, 1u << 24))) {  // half a second
-    session_ = openSession(device);
+    : device_(device), own_(device), sink_(std::move(sink)), store_(std::make_unique<Store>(std::clamp(config.bitrate / 16, 1u << 20, 1u << 24))) {  // half a second
+    device_->GetImmediateContext(&context_);
+    if (config.apart) try {
+        separate();
+        open(config);
+    } catch (const Failure& f) {
+        logLine("the encoder gets no device of its own: %s %08lx", f.what.c_str(), f.code);
+        fence_.Reset();
+        own_ = device_;
+    }
+    if (!session_) open(config);
+    collector_ = std::thread([this] { collect(); });
+}
+
+// The pictures are in memory that both devices see.
+void VideoEncoder::separate() {
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<ID3D11Device5> modern;
+    ComPtr<ID3D11DeviceContext> context;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS4 able{};
+    check(device_.As(&dxgi), "no card");
+    check(dxgi->GetAdapter(&adapter), "no card");
+    check(device_.As(&modern), "no fences");  // Windows has them since 2017
+    if (FAILED(device_->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS4, &able, sizeof able)) || !able.ExtendedNV12SharedTextureSupported) throw Failure{E_NOTIMPL, "pictures cannot be shared"};
+    check(modern->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)), "fence");
+    reached_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    own_ = makeDevice(adapter.Get(), context);
+}
+
+void VideoEncoder::open(const Config& config) {
+    session_ = openSession(own_.Get());
     api_ = library().api;
     try {
         GUID codec = guidOf(config.codec);
@@ -204,7 +235,6 @@ VideoEncoder::VideoEncoder(ID3D11Device* device, const Config& config, std::func
         close();
         throw;
     }
-    collector_ = std::thread([this] { collect(); });
 }
 
 VideoEncoder::~VideoEncoder() {
@@ -214,8 +244,16 @@ VideoEncoder::~VideoEncoder() {
 
 void VideoEncoder::addInput() {
     auto input = std::make_unique<Input>();
-    D3D11_TEXTURE2D_DESC desc{(UINT)format_.width, (UINT)format_.height, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
-    check(device_->CreateTexture2D(&desc, nullptr, &input->texture), "NV12 texture");
+    D3D11_TEXTURE2D_DESC desc{(UINT)format_.width, (UINT)format_.height, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, UINT(fence_ ? D3D11_RESOURCE_MISC_SHARED : 0)};
+    check(own_->CreateTexture2D(&desc, nullptr, &input->own), "NV12 texture");
+    input->texture = input->own;
+    if (fence_) {
+        ComPtr<IDXGIResource> resource;
+        HANDLE shared = nullptr;
+        check(input->own.As(&resource), "shared picture");
+        check(resource->GetSharedHandle(&shared), "shared picture");
+        check(device_->OpenSharedResource(shared, IID_PPV_ARGS(input->texture.ReleaseAndGetAddressOf())), "shared picture");
+    }
     D3D11_RENDER_TARGET_VIEW_DESC view{DXGI_FORMAT_R8_UNORM, D3D11_RTV_DIMENSION_TEXTURE2D};
     check(device_->CreateRenderTargetView(input->texture.Get(), &view, &input->luma), "luma view");
     view.Format = DXGI_FORMAT_R8G8_UNORM;
@@ -225,7 +263,7 @@ void VideoEncoder::addInput() {
     reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
     reg.width = format_.width;
     reg.height = format_.height;
-    reg.resourceToRegister = input->texture.Get();
+    reg.resourceToRegister = input->own.Get();
     reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
     reg.bufferUsage = NV_ENC_INPUT_IMAGE;
     call(api_.nvEncRegisterResource(session_, &reg), "picture registration");
@@ -265,6 +303,8 @@ void VideoEncoder::close() {
     if (!session_) return;
     for (auto& input : inputs_) remove(*input);
     for (auto& output : outputs_) remove(*output);
+    inputs_.clear();
+    outputs_.clear();
     if (ended_) {
         NV_ENC_EVENT_PARAMS event{NV_ENC_EVENT_PARAMS_VER};
         event.completionEvent = ended_.get();
@@ -298,8 +338,23 @@ VideoEncoder::Input* VideoEncoder::input() {
     // Nothing may be drawn while the encoder holds on to a picture.
     if (best->mapped) api_.nvEncUnmapInputResource(session_, best->mapped);
     best->mapped = nullptr;
+    best->finished = 0;
     best->drawn = ++drawn_;
     return best;
+}
+
+void VideoEncoder::complete(Input* picture) {
+    ComPtr<ID3D11DeviceContext4> context;
+    if (fence_ && SUCCEEDED(context_.As(&context)) && SUCCEEDED(context->Signal(fence_.Get(), completed_ + 1))) picture->finished = ++completed_;
+    context_->Flush();
+}
+
+// A device that only encodes does not know what another one is still drawing. Usually that was finished long ago.
+void VideoEncoder::await(const Input& picture) {
+    while (fence_->GetCompletedValue() < picture.finished) {
+        check(fence_->SetEventOnCompletion(picture.finished, reached_.get()), "waiting for a picture");
+        if (WaitForSingleObject(reached_.get(), 3000) != WAIT_OBJECT_0) throw Failure{DXGI_ERROR_DEVICE_HUNG, "a picture was not drawn"};
+    }
 }
 
 bool VideoEncoder::submit(Input* picture, int64_t index, bool key) {
@@ -327,6 +382,10 @@ bool VideoEncoder::submit(Input* picture, int64_t index, bool key) {
     }
     try {
         if (!picture->mapped) {
+            if (fence_) {
+                if (!picture->finished) complete(picture);
+                await(*picture);
+            }
             NV_ENC_MAP_INPUT_RESOURCE map{NV_ENC_MAP_INPUT_RESOURCE_VER};
             map.registeredResource = picture->registered;
             call(api_.nvEncMapInputResource(session_, &map), "picture mapping");

@@ -38,7 +38,7 @@ $film = "$PSScriptRoot\film.hlsl"
 $entries = @(
     @('vsScreen', 'vs_5_0', ''), @('vsPointer', 'vs_5_0', ''), @('psCopy', 'ps_5_0', ''), @('psCopyHdr', 'ps_5_0', 'psCopy'),
     @('psScale', 'ps_5_0', ''), @('psScaleHdr', 'ps_5_0', 'psScale'), @('psEnlarge', 'ps_5_0', ''), @('psLuma', 'ps_5_0', ''), @('psLumaSharp', 'ps_5_0', ''), @('psTint', 'ps_5_0', ''), @('psKeep', 'ps_5_0', ''), @('psChroma', 'ps_5_0', ''), @('psLumaLarge', 'ps_5_0', ''), @('psChromaLarge', 'ps_5_0', ''), @('psPicture', 'ps_5_0', ''), @('psPointer', 'ps_5_0', ''))
-foreach ($name in 'psStored', 'psBegin', 'psLow', 'psMoments', 'psLine', 'psColour', 'psMissing', 'psAgain', 'psSoft', 'psBand', 'psPower', 'psGain', 'psSame', 'psLower', 'psWide', 'psTallLuma', 'psTallColour') { $entries += , @($name, 'ps_5_0', '', $film) }
+foreach ($name in 'psBand', 'psPower', 'psMore', 'psStored', 'psLower', 'psWide', 'psTall') { $entries += , @($name, 'ps_5_0', '', $film) }
 foreach ($entry in $entries) {
     $out = "$work\$($entry[0]).h"
     $source = if ($entry[3]) { $entry[3] } else { $shader }
@@ -88,10 +88,11 @@ if ($Test) {
     # The later ones capture the real screen in real time, and one encoder manages about 320 pictures
     # of 2560x1440 a second for all of them.
     $waves = if ($Run) { , $Run } else {
-        @('colors', 'sharp', 'enlarge', 'memory', 'tracks', 'sync 0', 'sync 1', 'sync 2', 'middle', 'crash', 'replay 0', 'replay 1', 'replay 2', 'length', 'counter', 'games', 'panel', 'nvidia', 'snip', 'clipboard', 'keys', 'statistics', 'desktop 3'),
+        @('colors', 'sharp', 'enlarge', 'youtube', 'memory', 'tracks', 'sync 0', 'sync 1', 'sync 2', 'middle', 'crash', 'replay 0', 'replay 1', 'replay 2', 'length', 'counter', 'games', 'panel', 'nvidia', 'snip', 'clipboard', 'keys', 'statistics', 'desktop 3'),
         @('rate 0', 'rate 1', 'rate 2', 'modes 0', 'modes 1', 'modes 2'),
         @('clip-reader', 'clip-pictures 0', 'clip-pictures 1', 'clip-pictures 2', 'clip-pictures 3', 'clip-pictures 4', 'clip-exact', 'clip-playing 0', 'clip-playing 1', 'clip-trouble', 'explorer', 'view', 'sensors'),
         @('clip-parts 0', 'clip-parts 1', 'clip-parts 2', 'clip-parts 3', 'cut 0', 'cut 1', 'cut 2'),
+        @('apart 0', 'apart 1', 'apart 2'),
         @('follow', 'start 120', 'shots', 'foreign'),
         @('start 60', 'app')
     }

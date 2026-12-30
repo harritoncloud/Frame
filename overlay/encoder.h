@@ -25,26 +25,32 @@ public:
         uint32_t bitrate = 60'000'000;
         int preset = 4;  // 1 is fastest, 7 looks best
         RateMode mode = RateMode::Constant;
+        // With a device of its own. Encoding takes four milliseconds and more, and for the driver whatever is drawn on the same
+        // device has to wait for it, while Windows waits for both before it hands out the next picture of the monitor.
+        bool apart = false;
     };
     // A picture on the card. It is drawn once and can be encoded several times.
     struct Input {
-        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11Texture2D> texture, own;  // the same memory for whoever draws and for the encoder
         ComPtr<ID3D11RenderTargetView> luma, chroma;
         NV_ENC_REGISTERED_PTR registered = nullptr;
         NV_ENC_INPUT_PTR mapped = nullptr;  // from its first use until something new is drawn
         NV_ENC_BUFFER_FORMAT kind = NV_ENC_BUFFER_FORMAT_NV12;
         uint64_t drawn = 0;                 // which of all the pictures it holds
         uint64_t busy = 0;                  // the encoder reads it until this many results have come
+        uint64_t finished = 0;              // it is drawn when the card has come this far
     };
 
     VideoEncoder(ID3D11Device* device, const Config& config, std::function<void(EncodedFrame&&)> sink);
     ~VideoEncoder();
 
     Input* input();   // where to draw the next picture, null while the encoder is behind
+    void complete(Input* picture);  // the card may begin with what has been drawn. Without this it does so when the picture is sent
     bool submit(Input* picture, int64_t index, bool key);  // starts what has been drawn, false while the encoder is behind
     // Hands over everything that is still inside, no frames may follow. Gives up when nothing has come for so many milliseconds.
     void drain(DWORD patience = 4000);
     bool failed() const { return failed_; }
+    bool apart() const { return !!fence_; }  // it really has a device of its own
     size_t deepest() const { return deepest_; }  // so many pictures were inside at the same time
     size_t buffers() const { return inputs_.size() + outputs_.size(); }  // for the thread that submits
     const VideoFormat& format() const { return format_; }
@@ -58,6 +64,9 @@ private:
     };
     size_t room_ = 16;                         // so many pictures, and outputs, at most
     static constexpr uint64_t kIdle = 240;     // one that has not been needed for so many pictures goes
+    void separate();
+    void open(const Config& config);
+    void await(const Input& picture);
     void collect();
     void wake();
     void call(NVENCSTATUS status, const char* what);
@@ -67,7 +76,11 @@ private:
     void remove(Output& output);
     void close();
 
-    ComPtr<ID3D11Device> device_;
+    ComPtr<ID3D11Device> device_, own_;        // whoever draws, and the encoder
+    ComPtr<ID3D11DeviceContext> context_;
+    ComPtr<ID3D11Fence> fence_;                // how far the drawing has come, if the encoder has a device of its own
+    uint64_t completed_ = 0;
+    Handle reached_;
     NV_ENCODE_API_FUNCTION_LIST api_{};
     void* session_ = nullptr;
     VideoFormat format_;
